@@ -556,6 +556,13 @@ static void run_emulator(void) {
     // Draw the border once; the emulator only ever touches the inner region.
     video_clear(RGB565(0, 0, 0));
 
+#if ENABLE_ACTIVISION
+    // The disk icon lives in that border, so once drawn it stays until it is
+    // erased rather than being overwritten by the next frame.
+    absolute_time_t icon_off_at = get_absolute_time();
+    bool            icon_on     = false;
+#endif
+
     for (;;) {
         // One frame: 262 scanlines of Z80 + VDP.
         for (int y = 0; y < CV_LINES_PER_FRAME; y++) {
@@ -616,7 +623,45 @@ static void run_emulator(void) {
         // pico-bootLoader picker or the UF2 bootloader -- is now a one-second
         // HOLD of Button 1 in the menu instead. Two presses from a game: tap
         // to reach the menu, hold to leave.
-        if (!gpio_get(PIN_BUTTON1)) break;
+#if ENABLE_ACTIVISION
+        // Button 2: write the EEPROM without leaving the game, so a score can
+        // be kept without going back to the browser for it.
+        //
+        // Only for a game loaded from the SD card. A cartridge in the shield
+        // has its own real EEPROM and sav_path is empty for it, so there is
+        // nothing here to write.
+        {
+            static bool b2_prev = false;
+            const bool b2 = !gpio_get(PIN_BUTTON2);
+            if (b2 && !b2_prev && sav_path[0]) {
+                eeprom_save();
+                menu_save_icon(true);
+                icon_off_at = make_timeout_time_ms(EEPROM_ICON_MS);
+                icon_on     = true;
+            }
+            b2_prev = b2;
+        }
+
+        if (icon_on && time_reached(icon_off_at)) {
+            menu_save_icon(false);
+            icon_on = false;
+        }
+#endif
+
+        if (!gpio_get(PIN_BUTTON1)) {
+#if ENABLE_ACTIVISION
+            // Save on the way out too, and show the same icon, so leaving
+            // looks like saving in place. The browser's save is then a no-op,
+            // because nothing is dirty any more.
+            if (sav_path[0]) {
+                eeprom_save();
+                menu_save_icon(true);
+                sleep_ms(EEPROM_ICON_MS);
+                menu_save_icon(false);
+            }
+#endif
+            break;
+        }
 
 #if EMU_DEBUG_OVERLAY
         // Emulated CPU state, refreshed a few times a second in the border

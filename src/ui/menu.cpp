@@ -1412,6 +1412,61 @@ bool menu_select_rom(char *out_path, size_t out_len) {
 // ---------------------------------------------------------------------------
 // Simple full-screen message, used for boot progress and fatal errors
 // ---------------------------------------------------------------------------
+// A 16x16 disk, bottom right.
+//
+// The ColecoVision picture is 256x192 centred in a 320x240 frame, so it ends
+// at y 215 and the icon at y 220 sits in the border. The emulator redraws only
+// the picture, so this stays put until it is erased rather than being wiped
+// the next frame.
+#define SAVE_ICON_SIZE 16
+#define SAVE_ICON_X    (FB_WIDTH  - SAVE_ICON_SIZE - 4)
+#define SAVE_ICON_Y    (FB_HEIGHT - SAVE_ICON_SIZE - 4)
+
+void menu_save_icon(bool on) {
+    // The border sits OUTSIDE the 16x16 disk, so the whole thing occupies
+    // 18x18 and the erase has to cover that, not just the disk.
+    const int bx = SAVE_ICON_X - 1, by = SAVE_ICON_Y - 1;
+    const int bsize = SAVE_ICON_SIZE + 2;
+
+    if (!on) {
+        video_fill_rect(bx, by, bsize, bsize, RGB565(0, 0, 0));
+        return;
+    }
+
+    const uint16_t frame = RGB565( 45, 105, 180);   // medium blue
+    const uint16_t body  = RGB565(120, 200, 255);   // light blue
+    const uint16_t dark  = RGB565( 40,  90, 140);
+    const uint16_t label = RGB565(235, 245, 255);
+
+    const int x = SAVE_ICON_X, y = SAVE_ICON_Y;
+
+    // Start from black so the cut corner is background, not a blue triangle.
+    video_fill_rect(bx, by, bsize, bsize, RGB565(0, 0, 0));
+
+    // The disk, with its top-right corner cut away: the first four rows are
+    // 12, 13, 14 and 15 wide, and the rest full width.
+    for (int j = 0; j < 16; j++) {
+        const int w = (j >= 4) ? 16 : (12 + j);
+        video_fill_rect(x, y + j, w, 1, body);
+    }
+
+    // The outline follows that shape rather than boxing it in: three straight
+    // sides, a right side that only starts below the cut, and a staircase
+    // along the diagonal.
+    video_fill_rect(bx,      by,      14,  1, frame);   // top, as far as the cut
+    video_fill_rect(bx,      by,       1, 18, frame);   // left
+    video_fill_rect(bx,      by + 17, 18,  1, frame);   // bottom
+    video_fill_rect(bx + 17, by +  5,  1, 13, frame);   // right, below the cut
+    for (int j = 0; j < 4; j++)
+        video_fill_rect(x + 12 + j, y + j, 1, 1, frame);
+
+    video_fill_rect(x + 4, y + 1, 8, 6, dark);      // shutter
+    video_fill_rect(x + 9, y + 2, 2, 4, body);      // its slot
+    video_fill_rect(x + 3, y + 9, 10, 6, label);    // paper label
+    video_fill_rect(x + 4, y + 11, 8, 1, dark);     // two written lines
+    video_fill_rect(x + 4, y + 13, 6, 1, dark);
+}
+
 void menu_message(const char *title, const char *line1, const char *line2,
                   bool is_error) {
     video_clear(COL_BG);

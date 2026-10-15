@@ -256,8 +256,16 @@ in the device-address byte, a 24C256 takes two.
 Contents are kept in a file beside the ROM, same name with `.sav`. The file's
 size records which chip the game has, so `EEPROM_DEFAULT_BYTES` only matters
 the first time a game is played. It is written on the way back to the browser,
-which is the only way out of a game, and only when the game actually changed
+and also whenever **Button 2** is pressed during a game, so a score can be kept
+without leaving. Either way it is only rewritten if the game actually changed
 something.
+
+A small light-blue disk icon with a medium-blue border appears in the
+bottom-right corner for
+`EEPROM_ICON_MS` to show it happened. That corner is border, not picture -- the
+ColecoVision image is 256x192 centred in 320x240, so it ends at y 215 and the
+icon sits at y 220 -- which also means the emulator never overwrites it and it
+has to be erased deliberately.
 
 **SD-loaded games only.** A cartridge in the shield has its own real EEPROM on
 board; the chip is still emulated so the game runs, but no save file is

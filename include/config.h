@@ -231,6 +231,9 @@
 // is enough. EEPROM_24C08_BYTES or EEPROM_24C256_BYTES.
 #define EEPROM_DEFAULT_BYTES  EEPROM_24C256_BYTES
 
+// How long the disk icon stays on screen after the EEPROM is written.
+#define EEPROM_ICON_MS        250
+
 // Size of the PSRAM cartridge buffer, and so the largest cartridge accepted.
 // 1 MB is the MegaCart format's maximum. Every cartridge lives here, not just
 // bank-switched ones, which is what freed the SRAM the title chime needs.
@@ -621,7 +624,7 @@
 // perfectly matched an older decoder, and it took a full round of analysis to
 // realise the source and the firmware had diverged. Bump this whenever you
 // change something you intend to test.
-#define ACJ_BUILD_ID        "version 2.0b2"
+#define ACJ_BUILD_ID        "version 2.0b3"
 
 // ---------------------------------------------------------------------------
 // USB clock test mode overrides. Placed last so they win over the settings

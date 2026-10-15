@@ -39,3 +39,8 @@ int menu_boot_options(void);
 
 // Hold a message until any button is pressed and released.
 void menu_wait_any_input(const char *title, const char *l1, const char *l2);
+
+// A small disk icon in the bottom-right corner, clear of the emulator's
+// picture, shown briefly when the EEPROM has been written. Call with false to
+// erase it again.
+void menu_save_icon(bool on);
