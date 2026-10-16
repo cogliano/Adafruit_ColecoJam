@@ -79,3 +79,7 @@ uint32_t cv_rom_boot_bank(void);
 // The bank currently mapped at 0x8000, for diagnosing a MegaCart that starts
 // and then loses its way.
 uint32_t cv_rom_cur_bank(void);
+
+// True when the loaded cartridge is an Activision PCB, which is the only kind
+// that carries an EEPROM. Nothing else has anything to save.
+bool cv_rom_has_eeprom(void);

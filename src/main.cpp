@@ -633,7 +633,10 @@ static void run_emulator(void) {
         {
             static bool b2_prev = false;
             const bool b2 = !gpio_get(PIN_BUTTON2);
-            if (b2 && !b2_prev && sav_path[0]) {
+            // Only for a cartridge that actually has an EEPROM. On anything
+            // else there is nothing to write, and an icon would be claiming
+            // something happened when nothing did.
+            if (b2 && !b2_prev && sav_path[0] && cv_rom_has_eeprom()) {
                 eeprom_save();
                 menu_save_icon(true);
                 icon_off_at = make_timeout_time_ms(EEPROM_ICON_MS);
@@ -653,7 +656,7 @@ static void run_emulator(void) {
             // Save on the way out too, and show the same icon, so leaving
             // looks like saving in place. The browser's save is then a no-op,
             // because nothing is dirty any more.
-            if (sav_path[0]) {
+            if (sav_path[0] && cv_rom_has_eeprom()) {
                 eeprom_save();
                 menu_save_icon(true);
                 sleep_ms(EEPROM_ICON_MS);

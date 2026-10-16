@@ -260,6 +260,10 @@ and also whenever **Button 2** is pressed during a game, so a score can be kept
 without leaving. Either way it is only rewritten if the game actually changed
 something.
 
+Both are limited to cartridges that actually have an EEPROM -- Activision PCB
+ones. On anything else Button 2 does nothing, rather than showing an icon that
+claims something was written when there was nothing to write.
+
 A small light-blue disk icon with a medium-blue border appears in the
 bottom-right corner for
 `EEPROM_ICON_MS` to show it happened. That corner is border, not picture -- the

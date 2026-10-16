@@ -1453,7 +1453,7 @@ void menu_save_icon(bool on) {
     // The outline follows that shape rather than boxing it in: three straight
     // sides, a right side that only starts below the cut, and a staircase
     // along the diagonal.
-    video_fill_rect(bx,      by,      14,  1, frame);   // top, as far as the cut
+    video_fill_rect(bx,      by,      13,  1, frame);   // top, as far as the cut
     video_fill_rect(bx,      by,       1, 18, frame);   // left
     video_fill_rect(bx,      by + 17, 18,  1, frame);   // bottom
     video_fill_rect(bx + 17, by +  5,  1, 13, frame);   // right, below the cut

@@ -436,6 +436,14 @@ uint32_t cv_rom_cur_bank(void) {
 #endif
 }
 
+bool cv_rom_has_eeprom(void) {
+#if ENABLE_ACTIVISION
+    return cv_activision;
+#else
+    return false;
+#endif
+}
+
 void cv_render_audio(int16_t *buf, int count) {
     psg_render(buf, count);
 #if ENABLE_SGM
