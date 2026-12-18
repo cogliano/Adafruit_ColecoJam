@@ -293,8 +293,55 @@ int cart_probe_bytes(uint8_t *dst, int max) {
 #define SEL_BASE     0x1FC0u          // 0xFFC0 within the CS3 window
 #define SEL_COUNT    0x40u            // 64 select addresses
 
+// Defined with cart_read() below: tells a real chip from an empty socket by
+// whether the bus follows what was read before it.
+static bool bank_is_empty(int bank, int probe_bank);
+
+// How this cartridge switches banks.
+//
+// Two mechanisms produce the same MegaCart layout -- 0x8000-0xBFFF fixed,
+// 0xC000-0xFFFF switchable 16 KB at a time -- and differ only in how the bank
+// is chosen:
+//
+//   SEL_BY_READ    read 0xFFC0+n. The address carries the bank, the data bus
+//                  is never driven. Classic MegaCart.
+//   SEL_BY_WRITE   write n to 0xFFFF. The bank travels on the data bus.
+//                  Opcode's later boards, measured on a Time Pilot cartridge:
+//                  writing 0 then 1 to 0xFFFF moved 0xC000 and 0xE000
+//                  together while 0x8000 stayed put, and the other three top
+//                  addresses did nothing at all.
+// How long a register write holds its data, in microseconds. A variable
+// rather than the constant, so the timing sweep can vary it; it starts at
+// CART_WRITE_US and every path restores it.
+#if CART_ALLOW_DATA_WRITE
+static uint32_t cart_write_us = CART_WRITE_US;
+
+// How a bank number is encoded on the data bus. Variables, not the constants,
+// so the encoding can be swept: the strobe form came from a model derived on
+// corrupted readings, and the plain form has never been tried at a hold time
+// long enough to be reliable.
+static uint8_t cart_bank_shift  = CART_BANK_SHIFT;
+static uint8_t cart_bank_strobe = CART_BANK_STROBE;
+#endif
+
+enum CartSelMode { SEL_BY_READ = 0, SEL_BY_WRITE };
+static CartSelMode cart_sel_mode = SEL_BY_READ;
+
+#if CART_ALLOW_DATA_WRITE
+static bool ocm_registers_undriven(void);           // defined further down
+#endif
+#if CART_ALLOW_DATA_WRITE
+void cart_ocm_write_bank(int reg, uint8_t bank);
+#endif
+
 // Point the switchable window at bank n.
 static inline void cart_select_bank(uint32_t n) {
+#if CART_ALLOW_DATA_WRITE
+    if (cart_sel_mode == SEL_BY_WRITE) {
+        cart_ocm_write_bank(3, (uint8_t)n);     // register 3 is 0xFFFF
+        return;
+    }
+#endif
     (void)cart_read_byte(3, (uint16_t)(SEL_BASE + (n & (SEL_COUNT - 1))));
 }
 
@@ -317,15 +364,151 @@ static uint32_t cart_bank_hash(uint32_t bank) {
 // the select with its own bank count. So the first count at which bank c reads
 // back the same as bank 0 is the real count. If bank 1 already matches bank 0
 // there is no banking hardware at all.
-static uint32_t cart_detect_banks(void) {
+static uint32_t cart_detect_banks_once(void) {
+    // Nothing to detect if the switchable window is an empty socket.
+    //
+    // A 16 KB cartridge populates CS0 and CS1 only, so 0xC000-0xFFFF is bare
+    // bus. Hashing it compares noise against noise: the hashes differ, which
+    // reads as "banked", and the search below then finds no match. That is how
+    // a 16 KB cartridge came to be read as 1 MB.
+    if (bank_is_empty(2, 0)) { cart_status.detect_why = 'E'; return 0; }
+
     const uint32_t h0 = cart_bank_hash(0);
-    if (cart_bank_hash(1) == h0) return 0;                  // not banked
+    if (cart_bank_hash(1) == h0) {                          // not banked
+        cart_status.detect_why = 'U';
+        return 0;
+    }
 
     for (uint32_t c = 2; c <= 64; c <<= 1) {
-        if (cart_bank_hash(c) == h0) return c;
+        if (cart_bank_hash(c) == h0) { cart_status.detect_why = 'B'; return c; }
     }
-    return 64;                                              // the format's max
+
+    // Selecting a bank changed what the window reads, but no count wrapped
+    // back to bank 0. Something is switching and its size is unknown.
+    cart_status.detect_why = 'X';
+
+    // Nothing matched. On a real MegaCart something always does -- selecting a
+    // bank past the count wraps to bank 0 -- so this means this pass did not
+    // read consistently, not that the cartridge is the largest the format
+    // allows. Treating it as 64 banks reads a megabyte of nothing, so say
+    // "no answer" and let the caller try again.
+    return 0;
 }
+
+// How many 16 KB banks the cartridge has, or 0 if it is not bank-switched.
+//
+// An empty switchable window and a cartridge that reads inconsistently both
+// come back as 0 from a single pass, and they need opposite handling: the
+// first really is a 16 KB cartridge, the second is a bank-switched cartridge
+// whose size has not been established yet. Retrying separates them, because an
+// empty socket is empty on every pass while a flaky read is not. The first
+// pass to produce a bank count wins; only a cartridge that produces none on
+// any pass is read as unbanked.
+// Settle on a selection mechanism, read-based first.
+//
+// Read-based is tried first because it drives nothing and so cannot contend
+// with anything. Write-based is only attempted when the register addresses
+// have been shown to be undriven, which is the same gate the dumper uses.
+static void cart_choose_sel_mode(void) {
+    cart_sel_mode = SEL_BY_READ;
+
+    const uint32_t h0 = cart_bank_hash(0);
+    if (cart_bank_hash(1) != h0 && cart_bank_hash(0) == h0) return;  // reads work
+
+#if CART_ALLOW_DATA_WRITE
+    if (ocm_registers_undriven()) {
+        cart_sel_mode = SEL_BY_WRITE;
+        const uint32_t w0 = cart_bank_hash(0);
+        if (cart_bank_hash(1) != w0 && cart_bank_hash(0) == w0) return;
+        cart_sel_mode = SEL_BY_READ;        // writes did nothing either
+    }
+#endif
+}
+
+static uint32_t cart_detect_banks(void) {
+#if CART_FORCE_BANKS
+    // Detection skipped entirely. See CART_FORCE_BANKS in config.h.
+    cart_status.detect_tries = 0;
+    cart_status.detect_why   = 'F';
+    return (uint32_t)CART_FORCE_BANKS;
+#else
+    cart_choose_sel_mode();
+
+    for (int attempt = 0; attempt < CART_DETECT_RETRIES; attempt++) {
+        const uint32_t banks = cart_detect_banks_once();
+        if (banks) {
+            cart_status.detect_tries = (uint8_t)(attempt + 1);
+            return banks;
+        }
+    }
+    cart_status.detect_tries = (uint8_t)CART_DETECT_RETRIES;
+    return 0;
+#endif
+}
+
+// One byte from the start of the switchable window for each of the first 16
+// banks, each read after selecting that bank. Sixteen identical bytes mean
+// the select is doing nothing.
+void cart_bank_probe(uint8_t *out16) {
+    cart_gpio_init();
+    for (uint32_t b = 0; b < 16; b++) {
+        cart_select_bank(b);
+        out16[b] = cart_read_byte(2, 0);
+    }
+    // The shield borrows the audio codec's I2C pins and the debug UART, so
+    // they have to go back however this function was reached.
+    cart_gpio_release();
+}
+
+
+// Is it safe to drive the data bus at the bank registers?
+//
+// The gate for everything below, and it is checked at run time on every
+// cartridge rather than trusted to a config switch. A standard 32 KB cartridge
+// has real ROM at 0xFFFC-0xFFFF and WILL drive it; driving against that is the
+// contention this avoids. Only a cartridge that holds the bus through 0xFFFB
+// and lets go at exactly 0xFFFC -- a mapper disabling its flash output over
+// its own registers -- gets written to.
+#if CART_ALLOW_DATA_WRITE
+static bool ocm_registers_undriven(void) {
+    uint8_t d[16];
+    char h[5];
+    cart_probe_register_bus(d, h);
+
+    // The last four must be a flat undriven level...
+    for (int i = 12; i < 16; i++)
+        if (d[i] != 0xC0 && d[i] != 0x40 && d[i] != 0x00 && d[i] != 0xFF)
+            return false;
+
+    // ...and the twelve before them must be real, varied data. Without this a
+    // cartridge whose whole upper window is an empty socket would look the
+    // same, and there would be nothing there to switch.
+    for (int i = 1; i < 12; i++)
+        if (d[i] != d[0]) return true;
+    return false;
+}
+
+#endif  // CART_ALLOW_DATA_WRITE
+
+// Checksum one 8 KB chip-select window, stopping short of 0x1FC0.
+//
+// The top 64 bytes of the 0xE000 window are 0xFFC0-0xFFFF, which is a
+// MegaCart's bank-select region: merely READING there switches a bank. A hash
+// that swept through it changed the thing it was measuring and made every
+// window look as though it had moved. cart_bank_hash() has always avoided
+// this; this function was written fresh and did not, which is what made the
+// first register-mapping matrix unreadable.
+#define WINDOW_HASH_LIMIT 0x1F00
+
+#if CART_ALLOW_DATA_WRITE
+static uint32_t window_hash(int w) {
+    uint32_t h = 2166136261u;
+    for (uint16_t off = 0; off < WINDOW_HASH_LIMIT; off += 32)
+        h = (h ^ cart_read_byte(w, off)) * 16777619u;
+    return h;
+}
+#endif
+
 
 uint32_t cart_read_banked(uint8_t *dst, uint32_t max_len,
                           cart_progress_fn progress) {
@@ -371,7 +554,7 @@ uint32_t cart_read_banked(uint8_t *dst, uint32_t max_len,
 // they were read: P populated, B uniform but 0xFF/0x00 so treated as a blank
 // part of a real chip, U uniform and floating so treated as absent, '-' not
 // reached.
-CartReadStatus cart_status = { 0, 0, { '-', '-', '-', '-', 0 }, 0 };
+CartReadStatus cart_status = { 0, 0, { '-', '-', '-', '-', 0 }, 0, 0, '-' };
 
 #if CART_TRIM_MIRROR
 // Shorten the last 8 KB if the chip there is smaller than its window.
@@ -478,6 +661,476 @@ static bool bank_is_empty(int bank, int probe_bank) {
     }
     return false;
 }
+
+
+// ---------------------------------------------------------------------------
+// Super Game Cartridge write probe
+// ---------------------------------------------------------------------------
+// An SGC switches banks by WRITING the bank number to 0xFFFC-0xFFFF, so the
+// number travels on the data bus. This shield reads that bus and never drives
+// it, which is why no sequence of addresses has ever switched one of these
+// cartridges. Driving it is possible -- D0-D7 are plain GPIO with no buffer --
+// but there are no series resistors, so if the cartridge is also driving a
+// line the only thing limiting the current is the two output impedances.
+// Roughly 22 mA a line even at the weakest drive setting, against a pad rated
+// for about 12 mA.
+//
+// So the question "is the cartridge driving the bus at those four addresses?"
+// has to be answered BEFORE anything is driven, and it can be, with reads
+// alone. If the CPLD gates its flash output off there -- which it must, or a
+// real ColecoVision would fight its own cartridge on every bank switch -- the
+// bus floats and driving is free.
+
+// Does one address follow the bus's recent history rather than supplying a
+// value of its own? That is what an undriven line does: the last value the bus
+// was driven to lingers on it. Same technique as bank_is_empty(), applied to a
+// single address instead of a whole bank.
+static bool addr_follows_history(int bank, uint16_t off, int probe_bank) {
+    const uint8_t va = cart_read_byte(probe_bank, 0x0000);
+    uint16_t ob = 0;
+    uint8_t  vb = va;
+    for (uint16_t o = 1; o < 0x2000 && vb == va; o = (uint16_t)(o + 37)) {
+        vb = cart_read_byte(probe_bank, o);
+        ob = o;
+    }
+    if (vb == va) return false;         // cannot drive two states: no verdict
+
+    for (int j = 0; j < 16; j++) {
+        cart_read_byte(probe_bank, 0x0000);
+        const uint8_t x = cart_read_byte(bank, off);
+        cart_read_byte(probe_bank, ob);
+        const uint8_t y = cart_read_byte(bank, off);
+        if (x != y) return true;
+    }
+    return false;
+}
+
+// Reads only -- safe on any cartridge, with nothing driven at any point.
+//
+// Reports the evidence rather than a verdict, because the history test can
+// only prove the positive. A value that FOLLOWS the bus history is certainly
+// floating; one that does not may be driven OR may be an undriven pin settling
+// to a consistent level, which RP2350-E9 makes it do. Those need opposite
+// conclusions and the one test cannot tell them apart, so an earlier version
+// of this that answered "driven" was overstating itself.
+//
+// What separates them is where the pattern begins. Fills out[0..15] with
+// 0xFFF0-0xFFFF: if the first twelve are varied plausible ROM and only the
+// last four are the flat E9 pattern, the cartridge is disabling its flash
+// output at exactly the register addresses, and the bus there is free.
+// `hist` gets 'Y' or 'N' per register address for whether it tracked history.
+// 'W' when banks are selected by writing 0xFFFF, 'R' when by reading
+// 0xFFC0+n. Reported separately from detect_why, which records why the bank
+// COUNT came out as it did and would otherwise be overwritten.
+char cart_sel_char(void) { return cart_sel_mode == SEL_BY_WRITE ? 'W' : 'R'; }
+
+#if CART_ALLOW_DATA_WRITE
+// Which data lines actually reach the bank register, and how many distinct
+// banks the low four bits can reach.
+//
+// Detection concluded two banks on a cartridge known to hold sixty-four, which
+// happens when only some of the eight data lines arrive: writing 2 puts a one
+// on D1 alone, and if D1 never gets there the cartridge sees 0 and shows bank
+// 0, which reads as "the count is 2".
+//
+// bits9 gets 'X' or '.' per data line, D0 first. A '.' on a high line is
+// ambiguous on its own -- writing 64 to a 64-bank cartridge wraps to bank 0
+// legitimately -- so *distinct* counts how many different banks appear across
+// values 0-15. Sixteen means the low four lines all work and the cartridge has
+// at least sixteen banks; two means only D0 is getting through.
+// Raw fingerprints of the switchable window, one per bank value 0-7, swept
+// twice.
+//
+// Reports numbers rather than a verdict. Three derived verdicts from this
+// probe have each been overturned by the next measurement, twice because the
+// probe itself was perturbing what it measured. Printing the fingerprints
+// leaves the reading to be done from the data.
+//
+// Only the 0xC000 window is fingerprinted: it has no select region in it and
+// none of the instability the 0xA000 window has shown, so a difference here
+// means the bank moved and nothing else.
+// The control that should have come first: is the window stable at all?
+//
+// Every interpretation so far -- "writes work", the register-to-window
+// mapping, the strobe bit -- rested on fingerprints differing between one
+// state and another. None of it means anything if the fingerprint of an
+// UNCHANGED window differs between two sweeps. This measures that directly,
+// and separates read noise from write disturbance:
+//
+//   quiet   eight sweeps with nothing written at all. More than one distinct
+//           value means the read path itself is unreliable on this cartridge
+//           and no write experiment can be interpreted.
+//   same    eight sweeps with the SAME value written before each. More
+//           distinct values than `quiet` means driving the bus disturbs the
+//           cartridge, over and above any read noise.
+//
+// Reads only for the first figure, so it is safe regardless.
+#if CART_ALLOW_DATA_WRITE
+// How repeatable the same write is, against the time the data is held.
+//
+// Writing one identical value eight times gave three different results, so the
+// write is non-deterministic -- the same input, different outcomes. That rules
+// out every model proposed so far, all of which were deterministic, and leaves
+// a short list of causes. Marginal setup or hold time is the one firmware can
+// test and fix: if the CPLD samples the bus at an edge and the data is not
+// settled, the value it catches varies.
+//
+// Five hold times, eight identical writes each, counting distinct outcomes.
+// A 1 anywhere means that timing is reliable and the dump becomes possible.
+// Fives all the way across means it is not timing, and firmware is out of
+// options.
+void cart_write_timing_sweep(const uint32_t **us5, int *out5) {
+    // Pushed into the hundreds of microseconds and beyond. A CPLD settles in
+    // nanoseconds, so needing this long is not digital setup time -- it looks
+    // like a node creeping toward a threshold it barely reaches, which is what
+    // 3.3 V pads driving a 5 V CMOS input through pull-downs would do. At
+    // 4 ms a switch a 64-bank dump still finishes in under two seconds, so
+    // being slow here is free.
+    static const uint32_t times[5] = { 256, 512, 1024, 2048, 4096 };
+    *us5 = times;
+
+    cart_gpio_init();
+    const CartSelMode saved_mode = cart_sel_mode;
+    const uint32_t    saved_us   = cart_write_us;
+    cart_sel_mode = SEL_BY_WRITE;
+
+    for (int t = 0; t < 5; t++) {
+        cart_write_us = times[t];
+        uint16_t seen[16];
+        int n = 0;
+        for (int k = 0; k < 16; k++) {
+            cart_select_bank(0);
+            uint16_t f = 0;
+            for (uint16_t off = 0; off < 0x2000; off += 32)
+                f = (uint16_t)((((f << 3) | (f >> 13)) + cart_read_byte(2, off)
+                                + off) & 0xFFFF);
+            bool dup = false;
+            for (int i = 0; i < n; i++) if (seen[i] == f) { dup = true; break; }
+            if (!dup) seen[n++] = f;
+        }
+        out5[t] = n;
+    }
+
+    cart_write_us = saved_us;
+    cart_sel_mode = saved_mode;
+    cart_gpio_release();
+}
+#endif
+
+#if CART_ALLOW_DATA_WRITE
+// The last untested combinations, on ground that is finally solid.
+//
+// At 512 us writes are perfectly repeatable and do nothing -- but what has
+// been written is (bank << 1) | 1, an encoding taken from a model built on
+// corrupted readings, and only ever to 0xFFFF. The plain bank value has never
+// been tried at a reliable hold time, and the matrix that ruled out the other
+// three addresses was the one this probe's own hash was corrupting.
+//
+// So: the plain value at each of the four addresses, then the strobe form at
+// 0xFFFF. out5 gets how many distinct fingerprints banks 0-7 produced in each
+// case. An 8 anywhere means that combination is the real mapper. All ones
+// means writes do nothing and the answer is not in firmware.
+void cart_encoding_probe(int *out5) {
+    cart_gpio_init();
+    const CartSelMode saved_mode  = cart_sel_mode;
+    const uint8_t     saved_shift = cart_bank_shift;
+    const uint8_t     saved_strobe = cart_bank_strobe;
+    cart_sel_mode = SEL_BY_WRITE;
+
+    for (int t = 0; t < 5; t++) {
+        const int reg = (t < 4) ? t : 3;        // t 0-3 are the four addresses
+        cart_bank_shift  = (t < 4) ? 0 : 1;     // t 4 is the strobe form
+        cart_bank_strobe = (t < 4) ? 0 : 1;
+
+        uint16_t seen[8];
+        int n = 0;
+        for (uint32_t v = 0; v < 8; v++) {
+            cart_ocm_write_bank(reg, (uint8_t)v);
+            uint16_t f = 0;
+            for (uint16_t off = 0; off < 0x2000; off += 32)
+                f = (uint16_t)((((f << 3) | (f >> 13)) + cart_read_byte(2, off)
+                                + off) & 0xFFFF);
+            bool dup = false;
+            for (int i = 0; i < n; i++) if (seen[i] == f) { dup = true; break; }
+            if (!dup) seen[n++] = f;
+        }
+        out5[t] = n;
+    }
+
+    cart_bank_strobe = saved_strobe;
+    cart_bank_shift  = saved_shift;
+    cart_sel_mode    = saved_mode;
+    cart_gpio_release();
+}
+#endif
+
+#if CART_ALLOW_DATA_WRITE
+// Which individual data lines reach the bank register, repeated for certainty.
+//
+// Writing the plain value to 0xFFFF gave 2 distinct fingerprints across banks
+// 0-7, and the strobe form gave 1. Both follow if exactly one line -- D0 --
+// reaches the CPLD's threshold: plain alternates D0 and so reaches banks 0
+// and 1, while the strobe form holds D0 high and so always reaches bank 1.
+// This checks that line by line rather than inferring it.
+//
+// Each bit is tried four times: write 0, fingerprint, write 1<<b, fingerprint.
+// 'X' means the two differed every time, '.' means never, '?' means sometimes
+// -- and at this hold time '?' should not appear, since the same write now
+// repeats perfectly.
+void cart_line_walk(char *out9) {
+    cart_gpio_init();
+    const CartSelMode saved_mode  = cart_sel_mode;
+    const uint8_t     saved_shift = cart_bank_shift;
+    const uint8_t     saved_strobe = cart_bank_strobe;
+    cart_sel_mode    = SEL_BY_WRITE;
+    cart_bank_shift  = 0;               // plain value: the bit under test only
+    cart_bank_strobe = 0;
+
+    for (int b = 0; b < 8; b++) {
+        int differed = 0;
+        for (int trial = 0; trial < 4; trial++) {
+            cart_ocm_write_bank(3, 0);
+            uint16_t f0 = 0;
+            for (uint16_t off = 0; off < 0x2000; off += 32)
+                f0 = (uint16_t)((((f0 << 3) | (f0 >> 13)) + cart_read_byte(2, off)
+                                 + off) & 0xFFFF);
+
+            cart_ocm_write_bank(3, (uint8_t)(1u << b));
+            uint16_t f1 = 0;
+            for (uint16_t off = 0; off < 0x2000; off += 32)
+                f1 = (uint16_t)((((f1 << 3) | (f1 >> 13)) + cart_read_byte(2, off)
+                                 + off) & 0xFFFF);
+
+            if (f0 != f1) differed++;
+        }
+        out9[b] = (differed == 4) ? 'X' : (differed == 0) ? '.' : '?';
+    }
+    out9[8] = 0;
+
+    cart_bank_strobe = saved_strobe;
+    cart_bank_shift  = saved_shift;
+    cart_sel_mode    = saved_mode;
+    cart_gpio_release();
+}
+#endif
+
+void cart_read_stability(int *quiet, int *same) {
+    cart_gpio_init();
+
+    uint16_t seen[8];
+    int n;
+
+    // Quiet: no writes anywhere.
+    n = 0;
+    for (int k = 0; k < 8; k++) {
+        uint16_t f = 0;
+        for (uint16_t off = 0; off < 0x2000; off += 32)
+            f = (uint16_t)((((f << 3) | (f >> 13)) + cart_read_byte(2, off) + off) & 0xFFFF);
+        bool dup = false;
+        for (int i = 0; i < n; i++) if (seen[i] == f) { dup = true; break; }
+        if (!dup) seen[n++] = f;
+    }
+    *quiet = n;
+
+#if CART_ALLOW_DATA_WRITE
+    // Same value written before each sweep. Any extra variation is the write.
+    const CartSelMode saved = cart_sel_mode;
+    cart_sel_mode = SEL_BY_WRITE;
+    n = 0;
+    for (int k = 0; k < 8; k++) {
+        cart_select_bank(0);
+        uint16_t f = 0;
+        for (uint16_t off = 0; off < 0x2000; off += 32)
+            f = (uint16_t)((((f << 3) | (f >> 13)) + cart_read_byte(2, off) + off) & 0xFFFF);
+        bool dup = false;
+        for (int i = 0; i < n; i++) if (seen[i] == f) { dup = true; break; }
+        if (!dup) seen[n++] = f;
+    }
+    *same = n;
+    cart_sel_mode = saved;
+#else
+    *same = 0;
+#endif
+
+    cart_gpio_release();
+}
+
+void cart_bank_fingerprints(uint16_t *fp8, uint16_t *fp8b, uint16_t *fp8w3) {
+    cart_gpio_init();
+    const CartSelMode saved = cart_sel_mode;
+    cart_sel_mode = SEL_BY_WRITE;
+
+    // The 0xE000 window for the same banks, to settle whether a bank is 8 KB
+    // or 16 KB. If 0xE000 moves with 0xC000 the pair is one 16 KB bank, which
+    // is what cart_read_banked() assumes; if only 0xC000 moves, banks are 8 KB
+    // and the dump layout is wrong.
+    for (uint32_t v = 0; v < 8; v++) {
+        cart_select_bank(v);
+        uint16_t f = 0;
+        for (uint16_t off = 0; off < WINDOW_HASH_LIMIT; off += 32)
+            f = (uint16_t)((((f << 3) | (f >> 13)) + cart_read_byte(3, off)
+                            + off) & 0xFFFF);
+        fp8w3[v] = f;
+    }
+
+    for (int pass = 0; pass < 2; pass++) {
+        uint16_t *out = pass ? fp8b : fp8;
+        for (uint32_t v = 0; v < 8; v++) {
+            cart_select_bank(v);
+            // Rotate, add the byte, add its offset.
+            //
+            // Three simpler mixers were tried and all of them collapsed a
+            // window of constant 0x00, 0x40 or 0xC0 to the same value, which
+            // would hide a floating bus -- the one thing this most needs to
+            // show. Checked against those four constants and against varied
+            // data before being used.
+            uint16_t f = 0;
+            for (uint16_t off = 0; off < 0x2000; off += 32)
+                f = (uint16_t)((((f << 3) | (f >> 13)) + cart_read_byte(2, off)
+                                + off) & 0xFFFF);
+            out[v] = f;
+        }
+    }
+
+    cart_sel_mode = saved;
+    cart_gpio_release();
+}
+
+void cart_bank_bit_walk(char *bits9, int *distinct) {
+    cart_gpio_init();
+    const CartSelMode saved = cart_sel_mode;
+    cart_sel_mode = SEL_BY_WRITE;
+
+    const uint32_t h0 = cart_bank_hash(0);
+    for (int b = 0; b < 8; b++)
+        bits9[b] = (cart_bank_hash(1u << b) != h0) ? 'X' : '.';
+    bits9[8] = 0;
+
+    uint32_t seen[16];
+    int n = 0;
+    for (uint32_t v = 0; v < 16; v++) {
+        const uint32_t h = cart_bank_hash(v);
+        bool dup = false;
+        for (int i = 0; i < n; i++) if (seen[i] == h) { dup = true; break; }
+        if (!dup) seen[n++] = h;
+    }
+    *distinct = n;
+
+    cart_sel_mode = saved;
+    cart_gpio_release();
+}
+#endif
+
+void cart_probe_register_bus(uint8_t *out16, char *hist5) {
+    cart_gpio_init();
+    for (int i = 0; i < 16; i++)
+        out16[i] = cart_read_byte(3, (uint16_t)(0x1FF0 + i));
+    for (int i = 0; i < 4; i++)
+        hist5[i] = addr_follows_history(3, (uint16_t)(0x1FFC + i), 0) ? 'Y' : 'N';
+    hist5[4] = 0;
+    cart_gpio_release();
+}
+
+#if CART_ALLOW_DATA_WRITE
+// Drive the data bus, at the weakest setting the pad offers.
+//
+// Value and drive strength are set before the direction, so the pin never
+// briefly drives the wrong level.
+static void cart_data_drive(uint8_t v) {
+    for (int i = 0; i < 8; i++) {
+        gpio_put(data_pins[i], (v >> i) & 1u);
+        gpio_set_drive_strength(data_pins[i], CART_WRITE_DRIVE);
+        gpio_set_dir(data_pins[i], GPIO_OUT);
+    }
+}
+
+// Release the data bus, driving every line LOW first.
+//
+// RP2350-E9: an undriven input can latch the level it was last driven to. A
+// line released from a high leaves bit n of every subsequent read stuck,
+// which corrupts the whole window -- writing an odd bank number made the
+// switchable window read differently each time, and that looked exactly like
+// bank switching. Driven low first, there is nothing to latch.
+static void cart_data_release(void) {
+    for (int i = 0; i < 8; i++) gpio_put(data_pins[i], 0);
+    sleep_us(cart_write_us);
+    for (int i = 0; i < 8; i++) {
+        gpio_set_dir(data_pins[i], GPIO_IN);
+        gpio_pull_down(data_pins[i]);
+    }
+    // And let the bus settle before anything reads it. The external
+    // pull-downs need time against the pads' leakage.
+    sleep_us(CART_SETTLE_US);
+}
+
+// One OCM register write: reg 0-3 is 0xFFFC-0xFFFF, which sets the bank shown
+// at 0xA000, 0xC000, 0xE000 and 0x8000 respectively.
+//
+// Data is driven while the address is already settled, the chip select is
+// pulsed for a couple of microseconds, and the bus is released immediately.
+// The overlap is as short as a write can be made.
+// Encode a bank number for the data bus. See CART_BANK_SHIFT in config.h.
+static inline uint8_t cart_bank_value(uint8_t bank) {
+    return (uint8_t)((uint8_t)(bank << cart_bank_shift) | cart_bank_strobe);
+}
+
+void cart_ocm_write_bank(int reg, uint8_t bank) {
+    cart_gpio_init();
+    const uint16_t addr = (uint16_t)((3u << 13) | (0x1FFC + (reg & 3)));
+
+    shift_out16((uint16_t)((addr & SR_ADDR_MASK) | (1u << SR_BIT_CS3)));
+    sleep_us(cart_write_us);
+    cart_data_drive(cart_bank_value(bank));
+    sleep_us(cart_write_us);
+    shift_out16((uint16_t)(addr & SR_ADDR_MASK));        // select asserted
+    sleep_us(cart_write_us);
+    // Deasserted while the data is still driven, so a mapper that latches on
+    // either edge of the select sees a valid value at both.
+    shift_out16((uint16_t)((addr & SR_ADDR_MASK) | (1u << SR_BIT_CS3)));
+    sleep_us(cart_write_us);
+    cart_data_release();
+    sleep_us(cart_write_us);
+}
+
+// Which register moves which window?
+//
+// Measured rather than assumed. Gearcoleco maps register 3 to 0x8000, and that
+// is what the dumper relies on, but a four-byte comparison at one window can
+// miss a switch that worked -- two banks may simply begin with the same bytes.
+// This hashes all four windows with each register set to 0 and again set to 1,
+// so any movement anywhere is caught.
+//
+// out16 gets '.' or 'X' for each register-window pair, register-major: index
+// r*4+w is window w under register r.
+void cart_ocm_map_probe(char *out17) {
+    cart_gpio_init();
+    for (int r = 0; r < 4; r++) {
+        uint32_t a0[4], a1[4], b0[4], b1[4];
+
+        // Each state is hashed twice. A window that disagrees with itself
+        // without anything being written is unstable, and saying so ('?') is
+        // worth more than counting it as a switch -- which is how the first
+        // matrix came back with a column of X's that meant nothing.
+        cart_ocm_write_bank(r, 0);
+        for (int w = 0; w < 4; w++) a0[w] = window_hash(w);
+        for (int w = 0; w < 4; w++) a1[w] = window_hash(w);
+
+        cart_ocm_write_bank(r, 1);
+        for (int w = 0; w < 4; w++) b0[w] = window_hash(w);
+        for (int w = 0; w < 4; w++) b1[w] = window_hash(w);
+
+        for (int w = 0; w < 4; w++) {
+            char c;
+            if (a0[w] != a1[w] || b0[w] != b1[w]) c = '?';   // unstable
+            else if (a0[w] != b0[w])              c = 'X';   // switched
+            else                                   c = '.';   // unchanged
+            out17[r * 4 + w] = c;
+        }
+    }
+    out17[16] = 0;
+    cart_gpio_release();
+}
+#endif  // CART_ALLOW_DATA_WRITE
 
 uint32_t cart_read(uint8_t *dst, uint32_t max_len) {
     cart_gpio_init();

@@ -583,6 +583,21 @@ int menu_scan_roms(void) {
 // ---------------------------------------------------------------------------
 // Screen drawing
 // ---------------------------------------------------------------------------
+// Version and build, right-justified in the title band.
+//
+// Shared by the ROM browser and the boot menu so the two cannot drift apart,
+// and so the width constraint is reasoned about once: there are 15 character
+// cells to the right of the logo, and this uses 14.
+static void draw_version_tag(void) {
+    char tag[24];
+    snprintf(tag, sizeof(tag), "v%s %s", ACJ_VERSION, ACJ_BUILD_ID);
+
+    const int x = FB_WIDTH - (int)strlen(tag) * CHAR_W - 4;
+    const int y = (LOGO_H - CHAR_H) / 2;
+    for (int i = 0; tag[i]; i++)
+        draw_char(x + i * CHAR_W, y, tag[i], COL_DIM, RGB565(0, 0, 0), false);
+}
+
 static void draw_frame(int selected, int scroll, const char *status,
                        uint16_t status_col) {
     clear_dim(COL_BG);
@@ -599,15 +614,9 @@ static void draw_frame(int selected, int scroll, const char *status,
     // a column of black padding -- start at the same x as the "SELECT GAME
     // CARTRIDGE" header, which is drawn at text column 1.
     draw_logo(LOGO_MENU_X, LOGO_MENU_Y);
-    {
-        // The build ID stays on screen so a stale flash is obvious at a
-        // glance. Right-justified, and centred vertically in the 16-pixel band.
-        const char *b = ACJ_BUILD_ID;
-        const int x = FB_WIDTH - (int)strlen(b) * CHAR_W - 4;
-        const int y = (LOGO_H - CHAR_H) / 2;
-        for (int i = 0; b[i]; i++)
-            draw_char(x + i * CHAR_W, y, b[i], COL_DIM, RGB565(0, 0, 0), false);
-    }
+    // Version and build stay on screen so a stale flash is obvious at a
+    // glance.
+    draw_version_tag();
 
     if (roms.count == 0) {
         draw_text_centered(11, "No .ROM files found in /coleco", COL_ERROR, COL_BG, false);
@@ -742,13 +751,102 @@ static bool edge_or_repeat(Repeat *r, uint16_t now, uint16_t mask) {
 //
 // Shared by the boot menu below and the waiting screen. The browser has its
 // own copy inline because it also folds in the screen saver's timing.
-static uint16_t boot_menu_buttons(void) {
-    uint16_t now = (uint16_t)(usb_host_raw_buttons(0) | usb_host_raw_buttons(1));
-    if (!gpio_get(PIN_BUTTON2)) now |= MENU_DOWN;
-    if (!gpio_get(PIN_BUTTON3)) now |= MENU_A;
-    if (!gpio_get(PIN_BUTTON1)) now |= MENU_START;
+// The board buttons, debounced.
+//
+// With an expansion module fitted these pins float rather than sitting high,
+// and two reads a few microseconds apart disagree. A single sample therefore
+// reports presses that never happened -- and, worse, reports them so often
+// that the pin never once reads released. Each pin has to read the same way
+// BOARD_BUTTON_STABLE calls running before that reading is believed, which a
+// real press (tens of milliseconds) satisfies easily and a floating pin does
+// not.
+#define BOARD_BUTTON_STABLE  4      // passes a change must persist to count
+#define BOARD_ARM_RELEASE   BOARD_ARM_RELEASE_PASSES
+
+static const uint8_t  board_pins[3] = { PIN_BUTTON1, PIN_BUTTON2, PIN_BUTTON3 };
+static const uint16_t board_maps[3] = { MENU_START, MENU_DOWN, MENU_A };
+
+struct BoardInput {
+    uint8_t agree[3];       // consecutive samples disagreeing with state
+    bool    state[3];       // the debounced reading
+    uint8_t rest[3];        // consecutive debounced-released passes
+    bool    armed[3];       // may report a press at all
+};
+
+// One debounced pass over the three board buttons.
+static void board_sample(BoardInput *b) {
+    for (int i = 0; i < 3; i++) {
+        const bool down = !gpio_get(board_pins[i]);
+        if (down == b->state[i]) {
+            b->agree[i] = 0;
+        } else if (++b->agree[i] >= BOARD_BUTTON_STABLE) {
+            b->state[i] = down;
+            b->agree[i] = 0;
+        }
+    }
+}
+
+// The debounced buttons, with unarmed ones withheld.
+//
+// A button must first read released for BOARD_ARM_RELEASE consecutive passes
+// -- about a fifth of a second -- before it can ever report a press. That one
+// rule does two jobs at once, and replaces the entry-baseline mask that stood
+// here through three failed attempts:
+//
+//   the press that opened the screen is swallowed, because Button 1 is still
+//   down and has not yet rested, which is what the old mask was for;
+//
+//   a pin that floats low can never report anything, because it never
+//   accumulates a fifth of a second of release -- whereas a baseline taken at
+//   entry only caught a pin that happened to read low at that instant, and a
+//   pin reading high just then escaped the mask and injected a press moments
+//   later. Five simulated float patterns, three of which defeated the
+//   baseline, all produce nothing here.
+//
+// Arming latches: once a button has rested, it stays armed for the life of
+// this screen, so rapid tapping is not throttled.
+static uint16_t board_input_poll(BoardInput *b) {
+    board_sample(b);
+
+    uint16_t now = 0;
+    for (int i = 0; i < 3; i++) {
+        if (!b->state[i]) {
+            if (b->rest[i] < BOARD_ARM_RELEASE && ++b->rest[i] >= BOARD_ARM_RELEASE)
+                b->armed[i] = true;
+            continue;
+        }
+        b->rest[i] = 0;
+        if (b->armed[i]) now |= board_maps[i];
+    }
     return now;
 }
+
+// Which buttons are still withheld, for the debug readout.
+#if SHOW_BOOT_INPUT_DEBUG
+static uint16_t board_unarmed(const BoardInput *b) {
+    uint16_t m = 0;
+    for (int i = 0; i < 3; i++)
+        if (!b->armed[i]) m |= board_maps[i];
+    return m;
+}
+#endif
+
+// Start a screen's board input. No baseline is taken: arming handles both the
+// held entry press and a floating pin, so there is nothing to sample here.
+static void board_input_begin(BoardInput *b) { *b = BoardInput{}; }
+
+// Both controllers, so either can drive a menu.
+static uint16_t pad_buttons(void) {
+    return (uint16_t)(usb_host_raw_buttons(0) | usb_host_raw_buttons(1));
+}
+
+// Deliberately no unmasked "read every button" helper here.
+//
+// There was one, and every screen that used it broke the same way: a board pin
+// that floats low never reads released, so any loop waiting for release waited
+// for ever. Each screen now takes its own BoardInput, which settles the filter
+// and masks what was already active. Reading the pins raw is what caused the
+// jam, so the function that made it easy is gone rather than documented.
 
 // Controllers, named rather than counted, as on the ROM browser.
 static void boot_menu_status(char *st, size_t n) {
@@ -763,18 +861,61 @@ static void boot_menu_status(char *st, size_t n) {
     if (!o) snprintf(st, n, "No controller connected");
 }
 
+#if SHOW_BOOT_INPUT_DEBUG
+// Raw input state, redrawn every pass rather than only when the frame changes.
+//
+// The point is to watch numbers move while a button is held, so this has to
+// update continuously -- a readout that only refreshes on a redraw would sit
+// still exactly when the selection is refusing to move, which is the case it
+// exists to explain.
+static void boot_menu_input_debug(uint16_t ignore_pad, uint16_t unarmed,
+                                  uint16_t brd) {
+    char l1[41], l2[41];
+    const uint16_t m0 = usb_host_raw_buttons(0);
+    const uint16_t m1 = usb_host_raw_buttons(1);
+
+    // brd is the DEBOUNCED board state, passed in rather than sampled again
+    // here. Reading the pins a second time was itself misleading: on a pin
+    // that floats, this sample and the one the menu acted on disagreed, so the
+    // readout contradicted the behaviour it was meant to explain.
+    // The report total is taken modulo 100000, and the masks to three hex
+    // digits: the count is a running total that can reach ten digits, which
+    // would push this line past both the buffer and the 40 columns the screen
+    // has. The low digits are the point -- what matters is watching it move.
+    // U is the unarmed mask; it was meant to be relabelled from D two builds
+    // ago and that edit silently failed to apply.
+    snprintf(l1, sizeof(l1), "R%05lu M0 %04X M1 %04X B%03X P%03X U%03X",
+             (unsigned long)(usb_host_report_count() % 100000u),
+             m0, m1, (unsigned)(brd & 0xFFFu),
+             (unsigned)(ignore_pad & 0xFFFu), (unsigned)(unarmed & 0xFFFu));
+
+    uint8_t raw[8];
+    const int n = usb_host_raw_report(0, raw, (int)sizeof(raw));
+    int o = snprintf(l2, sizeof(l2), "L%d ", usb_host_report_len(0));
+    for (int i = 0; i < n && o < (int)sizeof(l2) - 3; i++)
+        o += snprintf(l2 + o, sizeof(l2) - (size_t)o, "%02X", raw[i]);
+
+    // Padded to the full width and drawn WITH a background. These lines change
+    // length as the counter grows, and draw_text()'s last argument is draw_bg:
+    // passing false leaves the previous frame's glyphs in place and each new
+    // one lands on top, which is why the first version of this readout came
+    // back illegible. The padding only erases because the background is drawn.
+    for (size_t i = strlen(l1); i < sizeof(l1) - 1; i++) l1[i] = ' ';
+    for (size_t i = strlen(l2); i < sizeof(l2) - 1; i++) l2[i] = ' ';
+    l1[sizeof(l1) - 1] = '\0';
+    l2[sizeof(l2) - 1] = '\0';
+
+    draw_text(0, ROW_HELP,     l1, COL_DIM, COL_BG, true);
+    draw_text(0, ROW_HELP + 1, l2, COL_DIM, COL_BG, true);
+}
+#endif
+
 static void boot_menu_frame(int sel, const char *const *items, int count) {
     clear_dim(COL_BG);
     draw_logo(LOGO_MENU_X, LOGO_MENU_Y);
 
     // Build ID in the title band, same place and colour as the browser.
-    {
-        const char *b = ACJ_BUILD_ID;
-        const int x = FB_WIDTH - (int)strlen(b) * CHAR_W - 4;
-        const int y = (LOGO_H - CHAR_H) / 2;
-        for (int i = 0; b[i]; i++)
-            draw_char(x + i * CHAR_W, y, b[i], COL_DIM, RGB565(0, 0, 0), false);
-    }
+    draw_version_tag();
     draw_text(0, LIST_TOP_ROW - 1, "SELECT OPTION:", COL_ACCENT, COL_BG, false);
 
     for (int i = 0; i < count; i++) {
@@ -800,9 +941,22 @@ int menu_boot_options(void) {
     };
     int sel = BOOT_OPT_LOAD;         // the default
 
-    // Button 1 is still held from boot -- that is how we got here -- so
-    // nothing is acted on until everything has been released.
-    bool swallow = true;
+    // Button 1 is still held from boot -- that is how we got here -- so what
+    // is already down when the menu opens must not act on it.
+    //
+    // Masked one bit at a time rather than all at once, and per source rather
+    // than over the two combined.
+    //
+    // Per bit, because waiting for everything to be released lets one input
+    // that never releases hold the whole menu shut. Per source, because the
+    // bits collide: the board's Button 2 and a pad's D-pad down are both
+    // MENU_DOWN, so a board pin that floats low masks that one bit and takes
+    // the controller's down with it. That is exactly what happened with an
+    // expansion module fitted -- the pad decoded MENU_DOWN correctly and the
+    // menu threw it away. Two masks, one per source, keep a bad pin to itself.
+    uint16_t ignore_pad = pad_buttons();
+    BoardInput board;
+    board_input_begin(&board);      // settles the filter, then masks what is on
     Repeat rpt = { 0, get_absolute_time(), 0 };
     bool need_redraw = true;
 
@@ -842,11 +996,17 @@ int menu_boot_options(void) {
             }
         }
 
-        uint16_t now = boot_menu_buttons();
-        if (swallow) {
-            if (now == 0) swallow = false;
-            else { now = 0; rpt.prev = 0; }
-        }
+        const uint16_t pad = pad_buttons();
+        const uint16_t brd = board_input_poll(&board);
+        ignore_pad &= pad;              // the pad's own mask, per bit
+        uint16_t now = (uint16_t)((pad & ~ignore_pad) | brd);
+        rpt.prev &= (uint16_t)(now | ~ignore_pad);
+
+#if SHOW_BOOT_INPUT_DEBUG
+        // Shows what the hardware reports, not what the menu has decided to
+        // act on, with the ignore mask beside it so the two can be compared.
+        boot_menu_input_debug(ignore_pad, board_unarmed(&board), brd);
+#endif
 
 #if MENU_SAVER_TIMEOUT_S > 0
         {
@@ -858,7 +1018,8 @@ int menu_boot_options(void) {
                     need_redraw = true;
                     now         = 0;        // the waking press does no more
                     rpt.prev    = 0;
-                    swallow     = true;     // ...until it is released
+                    ignore_pad  = pad;      // ...until it is released
+                    board_input_begin(&board);  // and the board must re-arm
                 }
             } else if (!saver &&
                        absolute_time_diff_us(last_input, t) >=
@@ -923,27 +1084,77 @@ int menu_boot_options(void) {
     }
 }
 
-void menu_wait_any_input(const char *title, const char *l1, const char *l2) {
+// The message and its prompt, drawn from scratch. Needed twice: once on
+// arrival, and again when a blanked screen is woken.
+static void wait_draw(const char *title, const char *l1, const char *l2) {
     menu_message(title, l1, l2, false);
     draw_text_centered(ROW_HELP, "Press any button to continue",
                        COL_DIM, COL_BG, false);
+}
 
-    // Wait for everything to be released first, so the press that got here
-    // does not immediately dismiss the message.
+void menu_wait_any_input(const char *title, const char *l1, const char *l2,
+                         uint32_t blank_after_s) {
+    wait_draw(title, l1, l2);
+
+    // Masked input, not raw.
+    //
+    // This waits for everything to be released before accepting a press, so
+    // that the press which got here does not dismiss the message immediately.
+    // Read raw, a board pin that floats low never reads released and the wait
+    // never ends: this screen sat there for ever with no button able to
+    // continue. board_input_begin() settles the filter and masks whatever is
+    // already active, which covers both the floating pin and the real press.
+    BoardInput board;
+    board_input_begin(&board);
+
+    for (;;) {                      // everything released
+        usb_host_task();
+        usb_msc_task();
+        if ((uint16_t)(pad_buttons() | board_input_poll(&board)) == 0) break;
+        sleep_ms(5);
+    }
+
+    // With blank_after_s set, the screen blanks once that long passes with no
+    // input, and the press that wakes it only wakes it -- the same rule the
+    // browser's screen saver follows, so a button never both restores the
+    // message and dismisses it in one go.
+    absolute_time_t last_input = get_absolute_time();
+    bool            blanked    = false;
+
     for (;;) {
         usb_host_task();
         usb_msc_task();
-        if (boot_menu_buttons() == 0) break;
+        const uint16_t now = (uint16_t)(pad_buttons() | board_input_poll(&board));
+
+        if (now) {
+            if (!blanked) break;                    // dismiss
+
+            wait_draw(title, l1, l2);
+            blanked = false;
+            while ((uint16_t)(pad_buttons() | board_input_poll(&board)) != 0) {
+                usb_host_task();
+                usb_msc_task();
+                sleep_ms(5);
+            }
+            last_input = get_absolute_time();
+            continue;
+        }
+
+        if (blank_after_s && !blanked &&
+            absolute_time_diff_us(last_input, get_absolute_time()) >=
+                (int64_t)blank_after_s * 1000000) {
+            video_clear(COL_BG);
+            blanked = true;
+        }
         sleep_ms(5);
     }
-    for (;;) {
-        usb_host_task();
-        usb_msc_task();
-        if (boot_menu_buttons() != 0) break;
-        sleep_ms(5);
-    }
+
     // And let go again, so the press is not seen twice.
-    while (boot_menu_buttons() != 0) { usb_host_task(); usb_msc_task(); sleep_ms(5); }
+    while ((uint16_t)(pad_buttons() | board_input_poll(&board)) != 0) {
+        usb_host_task();
+        usb_msc_task();
+        sleep_ms(5);
+    }
 }
 
 bool menu_select_rom(char *out_path, size_t out_len) {
@@ -973,7 +1184,17 @@ bool menu_select_rom(char *out_path, size_t out_len) {
     // Declared outside the screen-saver guard above because it is used
     // unconditionally further down -- inside it, this would not compile with
     // MENU_SAVER_TIMEOUT_S set to 0.
-    bool swallow_input = true;
+    // 0xFFFF, not a flag: the first pass ANDs it with what the pad actually
+    // has held, which leaves exactly those bits masked, and each clears as it
+    // releases. With nothing held the first pass clears it entirely.
+    //
+    // The board buttons carry their own mask inside BoardInput, settled and
+    // taken below, because their pins need debouncing first -- see
+    // board_input_begin(). Keeping the two apart is what stops a floating
+    // board pin from disabling the pad's D-pad in the same direction.
+    uint16_t swallow_pad = 0xFFFF;
+    BoardInput board;
+    board_input_begin(&board);
 
     // Remembered across calls, so returning from a game with Button 1 lands on
     // the cartridge you were just playing rather than the top of the list.
@@ -1124,12 +1345,16 @@ bool menu_select_rom(char *out_path, size_t out_len) {
             need_redraw = true;
         }
 
-        // Combine both controllers so either can drive the menu.
-        uint16_t now = (uint16_t)(usb_host_raw_buttons(0) | usb_host_raw_buttons(1));
-
-        // Board buttons work too, in case no pad is plugged in yet.
-        if (!gpio_get(PIN_BUTTON2)) now |= MENU_DOWN;
-        if (!gpio_get(PIN_BUTTON3)) now |= MENU_A;
+        // Combine both controllers so either can drive the menu, and the board
+        // buttons too, in case no pad is plugged in yet. Kept apart until the
+        // masks below have been applied: the two sources share bit values, so
+        // a board pin that floats low would otherwise disable the pad's D-pad
+        // in the same direction.
+        const uint16_t pad = (uint16_t)(usb_host_raw_buttons(0) |
+                                        usb_host_raw_buttons(1));
+        const uint16_t brd = (uint16_t)(board_input_poll(&board) &
+                                        (MENU_DOWN | MENU_A));
+        uint16_t now = (uint16_t)(pad | brd);
 
 #if MENU_SAVER_TIMEOUT_S > 0
         {
@@ -1157,7 +1382,8 @@ bool menu_select_rom(char *out_path, size_t out_len) {
                         // its auto-repeat branch on the very next pass and
                         // again 60 ms later -- which moved the cursor two
                         // places on a single press.
-                        swallow_input = true;
+                        swallow_pad = 0xFFFF;
+                        board_input_begin(&board);  // board must re-arm too
                         continue;
                     }
                     // Woken by Button 1: fall through, so a press that is held
@@ -1242,16 +1468,19 @@ bool menu_select_rom(char *out_path, size_t out_len) {
         }
 #endif
 
-        // Drop input that was already held, until every button is released.
+        // Drop input that was already held, one bit at a time.
         // Placed after the saver block so a held button still counts as
         // activity there and cannot let the saver restart underneath it.
-        if (swallow_input) {
-            if (now == 0) {
-                swallow_input = false;
-            } else {
-                now = 0;                 // as though nothing were pressed
-                rpt.prev = 0;            // so the next real press is an edge
-            }
+        //
+        // Per-bit and per-source for the same reasons as the boot menu:
+        // waiting for everything to be released lets one input that never
+        // releases hold the list shut, and masking the two sources together
+        // lets a board pin that floats low disable the pad's D-pad in the
+        // same direction. This screen is reachable with a module fitted.
+        swallow_pad &= pad;
+        if (swallow_pad) {
+            now = (uint16_t)((pad & ~swallow_pad) | brd);
+            rpt.prev &= (uint16_t)(now | ~swallow_pad);
         }
 
         // Button 1 HELD for a second: leave ColecoJam altogether. Returns false,

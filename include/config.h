@@ -204,6 +204,19 @@
 // ---------------------------------------------------------------------------
 #define ENABLE_MEGACART     1
 
+// Opcode Super Game Cartridge mapper, as used by Time Pilot, Gradius, Penguin
+// Adventure, Pacman DX and DK Jr. Arcade.
+//
+// Four independent 8 KB windows whose bank registers are WRITTEN at
+// 0xFFFC-0xFFFF, plus 1 KB of EEPROM on the cartridge. Nothing in such a ROM
+// declares the mapper, so it is recognised by CRC32 from the table in
+// src/emu/game_db.h -- which means only the listed ROMs get it.
+//
+// ROM files only. Because the bank number arrives on the data bus, the
+// cartridge shield cannot drive these carts: it reads the data bus and never
+// drives it, so no sequence of addresses will switch a bank.
+#define ENABLE_OCM          1
+
 // ---------------------------------------------------------------------------
 // Activision PCB cartridges, which carry a serial EEPROM for saved scores.
 //
@@ -244,6 +257,15 @@
 // Held on screen for CART_INFO_MS so it can be read without a serial console.
 #define SHOW_CART_INFO      0
 #define CART_INFO_MS        3000
+
+// The same report, for a cartridge read off the shield rather than a ROM file.
+//
+// The shield path used to start the game with nothing on screen between the
+// read and the first frame, so a cartridge that read wrongly was
+// indistinguishable from one the emulator could not run: both are a blank
+// screen. This shows the length, the bank count, the per-chip-select map and
+// the header bytes of the first and last bank before cv_load_rom() sees them.
+#define SHOW_CART_READ_INFO 0
 
 #define ENABLE_CART_READER  1
 
@@ -331,6 +353,138 @@
 // it is accepted as an empty socket. An absent chip is uniform every time; a
 // bus that has not settled is not, so retrying separates the two.
 #define CART_EMPTY_RETRIES  3
+
+// How many times bank detection is attempted before a cartridge is accepted as
+// not bank-switched.
+//
+// Detection works by selecting bank n and checking whether it reads back the
+// same as bank 0, which it does once n passes the real bank count. On a real
+// MegaCart some count always matches. When none does, the reads disagreed with
+// themselves -- and a single disagreeing pass used to be enough to conclude
+// "not banked", which reads a bank-switched cartridge as its first 32 KB and
+// starts a game that cannot run. Each attempt is independent, so a cartridge
+// is only called unbanked when every attempt says so.
+#define CART_DETECT_RETRIES 3
+
+// Override the detected bank count. 0 uses detection; otherwise this many
+// 16 KB banks are read regardless of what detection concluded.
+//
+// Diagnostic only -- leave at 0 for normal use, where it would force this many
+// banks onto every cartridge including a 16 KB one.
+//
+// It was added to test a 1024 KB Opcode cartridge that read as 32 KB, and it
+// settled the question: forcing 64 banks produced 64 identical copies of the
+// same 16 KB, because that cartridge's mapper never responded to the bank
+// select at all. Forcing a count cannot help when selecting does nothing.
+#define CART_FORCE_BANKS    0
+
+// Show one byte from the start of the switchable window for each of the first
+// 16 banks, after selecting that bank. All sixteen identical means selecting
+// a bank changes nothing, which is detection's problem rather than the
+// cartridge's. Requires SHOW_CART_READ_INFO.
+#define SHOW_CART_BANK_PROBE 0
+
+// Probe whether the cartridge drives the data bus at the Super Game Cart's
+// bank registers, 0xFFFC-0xFFFF. READS ONLY -- nothing is driven, so this is
+// safe on any cartridge, and it is the test that has to pass before
+// CART_ALLOW_DATA_WRITE is worth switching on.
+//
+// "float" means the cartridge leaves those addresses alone, so the shield
+// could drive the bank number there without fighting it. "driven" means the
+// cartridge supplies data and driving would put roughly 22 mA a line through
+// pads rated for about 12 mA, with no series resistors to limit it.
+#define SHOW_CART_WRITE_PROBE 0
+
+// Show which bank register moves which window. Answered the question it was
+// built for -- on a Time Pilot cartridge only 0xFFFF is a register, and it
+// moves 0xC000 and 0xE000 together -- so it is off. Turn it on for an
+// unfamiliar cartridge whose banking does not come out.
+#define SHOW_CART_MAP_PROBE 0
+
+// Show which data lines reach the bank register, and how many distinct banks
+// the low bits can select. For a cartridge whose bank count comes out far too
+// small -- the signature of some data lines not arriving.
+#define SHOW_CART_BIT_WALK  0
+
+// Print the raw fingerprint of the switchable window for bank values 0-7,
+// swept twice. Numbers rather than a verdict, for when the derived answers
+// disagree with each other.
+#define SHOW_CART_FINGERPRINTS 0
+
+// Try the plain bank value at all four register addresses, and the strobe form
+// at 0xFFFF. The combinations never tested at a reliable hold time.
+#define SHOW_CART_ENCODING 0
+
+// Which individual data lines reach the bank register, four trials each. The
+// confirming measurement for a cartridge where only some of the value arrives.
+#define SHOW_CART_LINE_WALK 0
+
+// The control: how repeatable a reading of the switchable window is, with and
+// without writing to the cartridge. Everything else here depends on it.
+#define SHOW_CART_STABILITY 0
+
+// Sweep the write hold time and report how repeatable an identical write is at
+// each. For a cartridge where the same write gives different results.
+#define SHOW_CART_WRITE_TIMING 0
+
+// Let the shield DRIVE the data bus to set a Super Game Cart bank register.
+//
+// Off, and it should stay off until SHOW_CART_WRITE_PROBE has reported that
+// those addresses float. D0-D7 go straight from the cartridge to the RP2350
+// with no buffer and no series resistors, so a cartridge driving 5V against a
+// pad driving low is limited only by the two output impedances -- about 22 mA
+// a line at the weakest drive setting, against roughly 12 mA recommended.
+// Brief pulses, but out of spec.
+//
+// Even when it works there is a second unknown: the RP2350 drives 3.3V and the
+// cartridge logic runs at 5V, so a high may not clear the CPLD's input
+// threshold. A TTL-level input (about 2.0 V) is fine; a true 5V CMOS one
+// (about 3.5 V) is not. Nothing is damaged by trying -- it simply will not
+// switch.
+//
+// 330 ohms in series on each data line would make contention survivable and
+// still leave valid levels, and is the cheap way to make this safe.
+#define CART_ALLOW_DATA_WRITE 0
+
+// How long the "cartridge not supported" screen stays up, in milliseconds.
+//
+// 0 waits for a button instead, which is the default: the message explains why
+// a cartridge will not run, and four seconds was not long enough to read it.
+// Waiting costs nothing here, because the cartridge cannot be played either
+// way -- there is no game behind the screen to get to.
+#define CART_UNSUPPORTED_MS 0
+
+// Drive strength and timing for those writes.
+//
+// 12 mA, the stiffest the pad offers. The weakest setting was insurance
+// against contention, and the FFF0-FFFF dump proved there is none at the
+// register addresses -- the cartridge lets go of the bus there. What is left
+// to fight is the shield's own pull-downs on D0-D7 and the gap between 3.3 V
+// logic and 5 V inputs, and for those the stiffest driver is simply better.
+#define CART_WRITE_DRIVE    GPIO_DRIVE_STRENGTH_12MA
+
+// Microseconds per phase of a register write. A CPLD needs nanoseconds; this
+// is slow on purpose, since the whole write happens a few hundred times.
+#define CART_WRITE_US       512
+
+// Microseconds to let the data bus settle after a write, before reading.
+//
+// The pads are released to inputs with pull-downs, and under RP2350-E9 that
+// takes real time to reach a trustworthy level. Too short and the first reads
+// after a write carry the written value back, which is indistinguishable from
+// the cartridge having switched a bank.
+#define CART_SETTLE_US      1000
+
+// How a bank number is encoded onto the data bus for a write-selected
+// cartridge: value = (bank << CART_BANK_SHIFT) | CART_BANK_STROBE.
+//
+// Measured, not assumed. Sweeping values 0-7 on a Time Pilot cartridge gave
+// one fingerprint for every EVEN value and four different ones for the odd
+// values -- D0 gating whether anything happens at all, with the bank number
+// carried on the bits above it. A shift of 0 with no strobe is the plain
+// encoding, for any cartridge that wants the bank number as-is.
+#define CART_BANK_SHIFT     0
+#define CART_BANK_STROBE    0
 
 #define CART_TRIM_MIRROR    1
 
@@ -609,6 +763,37 @@
 
 #define SHOW_HID_DEBUG      0
 
+// Raw input readout on the boot options menu.
+//
+// Three failures look identical from the outside -- the selection will not
+// move while a pad is named at the bottom of the screen -- and they need
+// opposite fixes:
+//
+//   reports frozen      the count stops rising while a button is held, so
+//                       the pad is enumerated but its IN transfers are not
+//                       completing. A USB or power problem, not a menu one.
+//   decoded to nothing  the count rises and the raw bytes change, but the
+//                       mask stays 0000: the report is arriving and the
+//                       decoder is not recognising the keypad in it.
+//   stuck held          the mask never returns to 0000, so the menu is
+//                       swallowing input while it waits for a release.
+//
+// R is the running report total, M0/M1 the decoded MENU_* masks, B the board
+// buttons, S the swallow flag, and the second line the first eight bytes of
+// pad 0's last report with its length.
+#define SHOW_BOOT_INPUT_DEBUG 0
+
+// Passes a board button must read released before a press from it counts.
+//
+// At 5 ms a pass, 40 is about a fifth of a second. It does two jobs: the press
+// that opened a screen is swallowed until released, and a pin that floats low
+// -- as GPIO 4 and 5 do with an expansion module fitted -- never reports
+// anything, because it never accumulates that much continuous release.
+// Arming latches per screen, so rapid tapping afterwards is not throttled.
+// Raise it if a floating pin still gets through; lower it if the first board
+// press after a screen opens feels ignored. The controller is unaffected.
+#define BOARD_ARM_RELEASE_PASSES 40
+
 // Print one line on the serial console (115200 baud, on the pins set by
 // PICO_DEFAULT_UART_* in CMakeLists.txt) whenever a controller's keypad key
 // or action buttons change
@@ -624,7 +809,14 @@
 // perfectly matched an older decoder, and it took a full round of analysis to
 // realise the source and the firmware had diverged. Bump this whenever you
 // change something you intend to test.
-#define ACJ_BUILD_ID        "version 2.0b3"
+// Release version, shown in the menu title band beside the build ID.
+//
+// The two are combined as "v<version> <build>". The band is only 15 characters
+// wide to the right of the logo, so a longer form such as
+// "version 2.0 (build 115)" would run into the artwork.
+#define ACJ_VERSION         "2.0"
+
+#define ACJ_BUILD_ID        "bld 148"
 
 // ---------------------------------------------------------------------------
 // USB clock test mode overrides. Placed last so they win over the settings

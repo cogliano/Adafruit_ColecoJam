@@ -378,6 +378,70 @@ static void eeprom_save(void) {
 }
 #endif  // ENABLE_ACTIVISION
 
+#if ENABLE_OCM
+// The Super Game Cartridge's own 1 KB EEPROM.
+//
+// Kept in the PSRAM scratch area well clear of the Activision EEPROM, which
+// uses the first 32 KB of it. A cartridge is one kind or the other, never
+// both, but giving them separate addresses means neither can corrupt the
+// other's save if that assumption is ever wrong.
+#define OCM_EEPROM_BYTES    0x400u
+#define OCM_EEPROM_OFFSET   0x8000u
+
+static uint8_t *ocm_eeprom_buffer(void) {
+    return cj_psram_scratch() + OCM_EEPROM_OFFSET;
+}
+
+// Must run AFTER cv_load_rom(), which is what decides a ROM is OCM at all.
+static void ocm_sav_load(const char *rom_path) {
+    uint8_t *buf = ocm_eeprom_buffer();
+    memset(buf, 0xFF, OCM_EEPROM_BYTES);        // erased, as a new chip is
+    cv_ocm_attach(buf);
+    cv_ocm_clear_dirty();
+
+    sav_path_for(rom_path);
+    if (!sav_path[0]) return;
+
+    FIL f;
+    if (f_open(&f, sav_path, FA_READ) != FR_OK) return;
+    UINT br = 0;
+    f_read(&f, buf, OCM_EEPROM_BYTES, &br);
+    f_close(&f);
+    printf("OCM EEPROM: loaded %u bytes from %s\n", (unsigned)br, sav_path);
+}
+
+static void ocm_sav_save(void) {
+    if (!sav_path[0] || !cv_ocm_dirty()) return;
+
+    FIL f;
+    if (f_open(&f, sav_path, FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) {
+        printf("OCM EEPROM: could not write %s\n", sav_path);
+        return;
+    }
+    UINT bw = 0;
+    f_write(&f, ocm_eeprom_buffer(), OCM_EEPROM_BYTES, &bw);
+    f_close(&f);
+    cv_ocm_clear_dirty();
+    printf("OCM EEPROM: wrote %u bytes to %s\n", (unsigned)bw, sav_path);
+}
+#endif  // ENABLE_OCM
+
+#if ENABLE_ACTIVISION || ENABLE_OCM
+// Save whichever kind of EEPROM the loaded cartridge has.
+//
+// One entry point so that every place a save happens -- Button 2 in a game,
+// Button 1 on the way out, and the return to the browser -- covers both kinds
+// without each one having to know which is loaded.
+static void cart_eeprom_save(void) {
+#if ENABLE_OCM
+    if (cv_rom_is_ocm()) { ocm_sav_save(); return; }
+#endif
+#if ENABLE_ACTIVISION
+    eeprom_save();
+#endif
+}
+#endif
+
 #if ENABLE_MEGACART
 // A megabyte through the shield takes a while; show how far it has got.
 static void cart_dump_progress(uint32_t done, uint32_t total) {
@@ -637,7 +701,7 @@ static void run_emulator(void) {
             // else there is nothing to write, and an icon would be claiming
             // something happened when nothing did.
             if (b2 && !b2_prev && sav_path[0] && cv_rom_has_eeprom()) {
-                eeprom_save();
+                cart_eeprom_save();
                 menu_save_icon(true);
                 icon_off_at = make_timeout_time_ms(EEPROM_ICON_MS);
                 icon_on     = true;
@@ -657,7 +721,7 @@ static void run_emulator(void) {
             // looks like saving in place. The browser's save is then a no-op,
             // because nothing is dirty any more.
             if (sav_path[0] && cv_rom_has_eeprom()) {
-                eeprom_save();
+                cart_eeprom_save();
                 menu_save_icon(true);
                 sleep_ms(EEPROM_ICON_MS);
                 menu_save_icon(false);
@@ -684,9 +748,16 @@ static void run_emulator(void) {
                 dbg = 0;
                 char l[48];
                 snprintf(l, sizeof(l),
-                         "PC%04X SP%04X bk%02lu HL%04X A%02X %s",
+                         // The word at SP in place of the bank number, which
+                         // is always 0 on a cartridge that is not banked. When
+                         // the PC has ended up at an RST vector, that word is
+                         // the address the trap will return to -- which names
+                         // the instruction that caused it, and is the one
+                         // thing that says where a hang actually began.
+                         "PC%04X SP%04X @%04X HL%04X A%02X %s",
                          z80.pc.w, z80.sp.w,
-                         (unsigned long)cv_rom_cur_bank(),
+                         (unsigned)(cv_bus_read(z80.sp.w) |
+                                    (cv_bus_read((uint16_t)(z80.sp.w + 1)) << 8)),
                          z80.hl.w, z80.af.b.h,
                          z80.iff1 ? "EI" : "DI");
                 menu_debug_line(ROWS_DEBUG, l);
@@ -701,11 +772,16 @@ static void run_emulator(void) {
                 static uint32_t prev_nmi = 0, prev_rd = 0;
                 char l2[48];
                 snprintf(l2, sizeof(l2),
-                         "F%lu A%lu N%lu R%lu ST%02X",
+                         // W is register writes to the VDP. Zero says nothing
+                         // ever programmed it, which R1 alone cannot: an
+                         // unprogrammed register and a display deliberately
+                         // switched off both read 00.
+                         "F%lu A%lu N%lu R%lu W%lu ST%02X",
                          (unsigned long)(vdp_frame_flags  % 100000),
                          (unsigned long)(vdp_irq_asserts  % 100000),
                          (unsigned long)(cv_nmi_count     % 100000),
                          (unsigned long)(vdp_status_reads % 100000),
+                         (unsigned long)(vdp_reg_writes   % 100000),
                          vdp.status);
                 (void)prev_nmi; (void)prev_rd;
                 prev_nmi = cv_nmi_count;
@@ -737,6 +813,29 @@ static void run_emulator(void) {
                          cv_bus_read((uint16_t)(z80.pc.w + 1)),
                          cv_bus_read((uint16_t)(z80.pc.w + 2)),
                          cv_last_nmi_pc);
+#if ENABLE_SGM
+                // Super Game Module, appended to the same line: the mapping
+                // in capitals when switched in, then how many times the game
+                // has written port 0x53, port 0x7F and the AY.
+                //
+                //   Gul 0/0/0    the game has never touched the module. The
+                //                blank screen is not an SGM emulation fault.
+                //   GUl 4/0/60   it opened the 24 KB window and is driving the
+                //                AY, so the module is being used and the hang
+                //                is somewhere else.
+                //   GuL 0/2/0    it has mapped RAM over the BIOS.
+                {
+                    bool up = false, lo = false;
+                    uint32_t w53 = 0, w7f = 0, way = 0;
+                    cv_sgm_debug(&up, &lo, &w53, &w7f, &way);
+                    const size_t o = strlen(l3);
+                    snprintf(l3 + o, sizeof(l3) - o, " G%c%c %lu/%lu/%lu",
+                             up ? 'U' : 'u', lo ? 'L' : 'l',
+                             (unsigned long)(w53 % 1000),
+                             (unsigned long)(w7f % 1000),
+                             (unsigned long)(way % 1000));
+                }
+#endif
                 menu_debug_line(ROWS_DEBUG - 1, l3);
 
                 pc_lo = 0xFFFF; pc_hi = 0x0000;
@@ -999,6 +1098,7 @@ int main(void) {
     if (!skip_cart && cart_present()) {
         menu_message("CARTRIDGE DETECTED", "Reading cartridge ROM...", nullptr, false);
         const uint8_t *cart_base = cart_buffer();
+        bool cart_banked = false;
 
 #if ENABLE_MEGACART
         // Try a bank-switched read first. It returns 0 for an ordinary
@@ -1009,7 +1109,8 @@ int main(void) {
             cart_len = cart_read_banked(cj_psram_base(), cj_psram_bytes(),
                                         cart_dump_progress);
             if (cart_len > 0) {
-                cart_base = cj_psram_base();
+                cart_base   = cj_psram_base();
+                cart_banked = true;
                 printf("Cartridge: %lu KB banked, read into PSRAM\n",
                        (unsigned long)(cart_len / 1024));
             }
@@ -1018,7 +1119,309 @@ int main(void) {
 #endif
         cart_len = cart_read(cart_buffer(), cart_buffer_size());
         printf("Cartridge read: %lu bytes\n", (unsigned long)cart_len);
-        if (cart_len >= 0x2000) {
+
+#if SHOW_CART_READ_INFO
+        // What came off the shield, before the emulator is handed it.
+        //
+        // A cartridge that read wrongly and a cartridge the emulator cannot
+        // run both show the same thing -- a blank screen -- so the read has to
+        // be visible on its own. The bank count here is what cart_read_banked()
+        // concluded, in how many passes; the four characters are the per-chip-
+        // select map; and the header bytes come from the first and last 16 KB
+        // of what was actually stored.
+        if (cart_len > 0) {
+            char l1[48], l2[48];
+            const uint32_t banks = cart_len / 0x4000u;
+            snprintf(l1, sizeof(l1), "%lu B = %lu KB %s %s t%d%c",
+                     (unsigned long)cart_len,
+                     (unsigned long)(cart_len / 1024),
+                     cart_status.banks,
+                     cart_banked ? "bank" : "flat",
+                     (int)cart_status.detect_tries,
+                     cart_status.detect_why);
+            // Which mechanism switched the banks, appended to the same line.
+            {
+                const size_t o = strlen(l1);
+                snprintf(l1 + o, sizeof(l1) - o, " %c", cart_sel_char());
+            }
+            if (cart_banked && banks > 1) {
+                const uint8_t *last = cart_base + (banks - 1) * 0x4000u;
+                snprintf(l2, sizeof(l2), "b0 %02X %02X %02X  b%lu %02X %02X %02X",
+                         cart_base[0], cart_base[1], cart_base[2],
+                         (unsigned long)(banks - 1),
+                         last[0], last[1], last[2]);
+            } else {
+                snprintf(l2, sizeof(l2), "hdr %02X %02X %02X  u%02X",
+                         cart_base[0], cart_base[1], cart_base[2],
+                         cart_status.uniform_value);
+            }
+            menu_message("CARTRIDGE READ", l1, l2, false);
+            sleep_ms(CART_INFO_MS);
+
+#if SHOW_CART_WRITE_PROBE
+        // Reads only. Answers whether driving the data bus at the Super Game
+        // Cart's bank registers would contend with the cartridge.
+        {
+            uint8_t rb[16];
+            char hist[5];
+            cart_probe_register_bus(rb, hist);
+            char p1[48], p2[48];
+            int o = snprintf(p1, sizeof(p1), "FFF0 ");
+            for (int i = 0; i < 8; i++)
+                o += snprintf(p1 + o, sizeof(p1) - (size_t)o, "%02X ", rb[i]);
+            o = snprintf(p2, sizeof(p2), "FFF8 ");
+            for (int i = 8; i < 16; i++)
+                o += snprintf(p2 + o, sizeof(p2) - (size_t)o, "%02X ", rb[i]);
+            menu_message("BANK REGISTER BUS", p1, p2, false);
+            sleep_ms(CART_INFO_MS + 2000);
+
+            // Where the data stops is the answer: varied bytes through FFFB
+            // and a flat pattern only in the last four means the cartridge is
+            // letting go of the bus exactly at its registers.
+            bool tail_flat = true;
+            for (int i = 12; i < 16; i++)
+                if (rb[i] != 0xC0 && rb[i] != 0x40 && rb[i] != 0x00 && rb[i] != 0xFF)
+                    tail_flat = false;
+            bool head_varied = false;
+            for (int i = 1; i < 12; i++)
+                if (rb[i] != rb[0]) { head_varied = true; break; }
+            char p3[48];
+            snprintf(p3, sizeof(p3), "hist %s  head %s  tail %s", hist,
+                     head_varied ? "varied" : "flat",
+                     tail_flat ? "flat" : "data");
+            menu_message("BANK REGISTER BUS",
+                         (head_varied && tail_flat)
+                             ? "registers look undriven: likely safe"
+                             : "inconclusive -- see the dump above",
+                         p3, false);
+            sleep_ms(CART_INFO_MS);
+        }
+#endif
+
+#if SHOW_CART_ENCODING && CART_ALLOW_DATA_WRITE
+        {
+            int e[5] = { 0, 0, 0, 0, 0 };
+            cart_encoding_probe(e);
+            char p1[48], p2[48];
+            snprintf(p1, sizeof(p1), "plain FFFC:%u D:%u E:%u F:%u",
+                     (unsigned)(e[0] & 15), (unsigned)(e[1] & 15),
+                     (unsigned)(e[2] & 15), (unsigned)(e[3] & 15));
+            snprintf(p2, sizeof(p2), "strobe FFFF:%u      (8 = switches)",
+                     (unsigned)(e[4] & 15));
+            bool any = false;
+            for (int i = 0; i < 5; i++) if (e[i] > 1) any = true;
+            menu_message(any ? "A COMBINATION SWITCHES" : "NO COMBINATION SWITCHES",
+                         p1, p2, !any);
+            sleep_ms(CART_INFO_MS + 4000);
+        }
+#endif
+
+#if SHOW_CART_LINE_WALK && CART_ALLOW_DATA_WRITE
+        {
+            char w[9];
+            cart_line_walk(w);
+            int reached = 0;
+            for (int i = 0; i < 8; i++) if (w[i] == 'X') reached++;
+            char p1[48], p2[48];
+            snprintf(p1, sizeof(p1), "D0-D7 reaching reg: %s", w);
+            snprintf(p2, sizeof(p2), "%u of 8 lines get through", (unsigned)(reached & 15));
+            menu_message(reached >= 7 ? "DATA BUS OK" : "DATA LINES NOT REACHING",
+                         p1, p2, reached < 7);
+            sleep_ms(CART_INFO_MS + 4000);
+        }
+#endif
+
+#if SHOW_CART_STABILITY
+        // The control. Reads only for the first figure.
+        {
+            int quiet = 0, same = 0;
+            cart_read_stability(&quiet, &same);
+            char p1[48], p2[48];
+            snprintf(p1, sizeof(p1), "8 sweeps, no writes:   %u distinct",
+                     (unsigned)(quiet & 15));
+            snprintf(p2, sizeof(p2), "8 sweeps, same write:  %u distinct",
+                     (unsigned)(same & 15));
+            menu_message(quiet > 1 ? "READS ARE UNRELIABLE" : "READ STABILITY",
+                         p1, p2, quiet > 1);
+            sleep_ms(CART_INFO_MS + 3000);
+        }
+#endif
+
+#if SHOW_CART_WRITE_TIMING && CART_ALLOW_DATA_WRITE
+        // Is the non-determinism a timing problem?
+        {
+            const uint32_t *us = nullptr;
+            int d[5] = { 0, 0, 0, 0, 0 };
+            cart_write_timing_sweep(&us, d);
+            char p1[48], p2[48];
+            int o = 0;
+            for (int i = 0; i < 3; i++)
+                o += snprintf(p1 + o, sizeof(p1) - (size_t)o, "%luus:%u  ",
+                              (unsigned long)us[i], (unsigned)(d[i] & 15));
+            o = 0;
+            for (int i = 3; i < 5; i++)
+                o += snprintf(p2 + o, sizeof(p2) - (size_t)o, "%luus:%u  ",
+                              (unsigned long)us[i], (unsigned)(d[i] & 15));
+            bool any_stable = false;
+            for (int i = 0; i < 5; i++) if (d[i] == 1) any_stable = true;
+            o = (int)strlen(p2);
+            snprintf(p2 + o, sizeof(p2) - (size_t)o, "%s",
+                     any_stable ? " <- 1 is reliable" : " none reliable");
+            menu_message("WRITE HOLD TIME vs REPEATS", p1, p2, !any_stable);
+            sleep_ms(CART_INFO_MS + 4000);
+        }
+#endif
+
+#if SHOW_CART_FINGERPRINTS && CART_ALLOW_DATA_WRITE
+        // Raw window fingerprints per bank value, swept twice.
+        {
+            uint16_t a[8], b[8], c[8];
+            cart_bank_fingerprints(a, b, c);
+            char p1[48], p2[48], p3[48];
+            int o = 0;
+            for (int i = 0; i < 4; i++)
+                o += snprintf(p1 + o, sizeof(p1) - (size_t)o, "%d:%04X ", i, a[i]);
+            o = 0;
+            for (int i = 4; i < 8; i++)
+                o += snprintf(p2 + o, sizeof(p2) - (size_t)o, "%d:%04X ", i, a[i]);
+            int unstable = 0;
+            for (int i = 0; i < 8; i++) if (a[i] != b[i]) unstable++;
+            int d2 = 0, d3 = 0;
+            for (int i = 0; i < 8; i++) {
+                bool dup2 = false, dup3 = false;
+                for (int j = 0; j < i; j++) {
+                    if (a[j] == a[i]) dup2 = true;
+                    if (c[j] == c[i]) dup3 = true;
+                }
+                if (!dup2) d2++;
+                if (!dup3) d3++;
+            }
+            // Masked to one digit each. All three are 0-8 by construction --
+            // they count over eight samples -- but the compiler cannot see
+            // that and assumes a full int, so it warns that 60 bytes might go
+            // into 48. Masking states the real range.
+            snprintf(p3, sizeof(p3), "unstable %u/8  C000 %u/8  E000 %u/8",
+                     (unsigned)(unstable & 15), (unsigned)(d2 & 15),
+                     (unsigned)(d3 & 15));
+            menu_message("BANK FINGERPRINTS", p1, p2, false);
+            sleep_ms(CART_INFO_MS + 3000);
+            menu_message("BANK FINGERPRINTS", p3,
+                         unstable ? "differences may be noise, not banks"
+                                  : "readings repeatable",
+                         unstable != 0);
+            sleep_ms(CART_INFO_MS);
+        }
+#endif
+
+#if SHOW_CART_BIT_WALK && CART_ALLOW_DATA_WRITE
+        // Which data lines actually reach the bank register.
+        //
+        // Detection settled on two banks for a cartridge known to hold many
+        // more, which is what happens when only some of the eight data lines
+        // arrive: writing 2 puts a one on D1 alone, and if D1 never gets there
+        // the cartridge shows bank 0 and the count reads as 2.
+        {
+            char bits[9];
+            int distinct = 0;
+            cart_bank_bit_walk(bits, &distinct);
+            char p1[48], p2[48];
+            snprintf(p1, sizeof(p1), "D0-D7 reaching reg: %s", bits);
+            snprintf(p2, sizeof(p2), "distinct banks in 0-15: %d of 16", distinct);
+            menu_message("BANK REGISTER BITS", p1, p2, distinct < 16);
+            sleep_ms(CART_INFO_MS + 2000);
+        }
+#endif
+
+#if SHOW_CART_MAP_PROBE && CART_ALLOW_DATA_WRITE
+        // Drives the bus. Only reached when CART_ALLOW_DATA_WRITE is on, which
+        // the probe above should have justified first.
+        {
+            // Which register moves which window, hashing whole 8 KB windows.
+            // All dots means no write reached the cartridge at all; anything
+            // else means writes work and tells us the real mapping.
+            char m[17];
+            cart_ocm_map_probe(m);
+            char p1[48], p2[48];
+            snprintf(p1, sizeof(p1), "FFFC %.4s   FFFD %.4s", m + 0, m + 4);
+            snprintf(p2, sizeof(p2), "FFFE %.4s   FFFF %.4s", m + 8, m + 12);
+            bool any = false, unstable = false;
+            for (int i = 0; i < 16; i++) {
+                if (m[i] == 'X') any = true;
+                if (m[i] == '?') unstable = true;
+            }
+            const char *title = any      ? "OCM WRITES WORK"
+                              : unstable ? "READINGS UNSTABLE"
+                                         : "OCM WRITES HAD NO EFFECT";
+            menu_message(title, p1, p2, !any);
+            sleep_ms(CART_INFO_MS + 3000);
+        }
+#endif
+
+#if SHOW_CART_BANK_PROBE && ENABLE_MEGACART
+            // Does selecting a bank change anything at all? One byte from the
+            // start of the switchable window per bank, banks 0-15. Sixteen
+            // identical bytes mean the select is not reaching the cartridge,
+            // which is why a bank-switched cartridge can read as unbanked.
+            {
+                uint8_t probe[16];
+                cart_bank_probe(probe);
+                char p1[48];
+                int o = snprintf(p1, sizeof(p1), "sel ");
+                for (int i = 0; i < 16; i++)
+                    o += snprintf(p1 + o, sizeof(p1) - (size_t)o, "%02X", probe[i]);
+                bool same = true;
+                for (int i = 1; i < 16; i++)
+                    if (probe[i] != probe[0]) { same = false; break; }
+                menu_message("BANK SELECT PROBE", p1,
+                             same ? "all 16 the same: select does nothing"
+                                  : "banks differ: select works",
+                             false);
+                sleep_ms(CART_INFO_MS);
+            }
+#endif
+        }
+#endif
+
+        // A cartridge whose mapper this shield cannot drive.
+        //
+        // On a flat 32 KB read, offset 0 is 0x8000 and offset 0x4000 is
+        // 0xC000. A real 32 KB game has code at 0xC000; a cartridge header
+        // signature there means both windows are showing the same bank,
+        // which is what a bank-switched cartridge looks like when its mapper
+        // has not responded to the bank select. Said plainly here, because
+        // the alternative is loading a third of a game and showing a blank
+        // screen with no explanation.
+        bool cart_unsupported = false;
+        if (!cart_banked && cart_len >= 0x8000 &&
+            ((cart_base[0x4000] == 0xAA && cart_base[0x4001] == 0x55) ||
+             (cart_base[0x4000] == 0x55 && cart_base[0x4001] == 0xAA))) {
+            cart_unsupported = true;
+#if CART_UNSUPPORTED_MS
+            menu_message("CARTRIDGE NOT SUPPORTED",
+                         "Bank-switched: only 32 KB readable.",
+                         "Continuing to the game menu.", true);
+            sleep_ms(CART_UNSUPPORTED_MS);
+#else
+            // Waits for a button. menu_wait_any_input() also services USB and
+            // MSC while it waits, so the pad stays alive and the board does
+            // not look hung.
+            // No second line: it only repeated the prompt underneath it.
+            // Blanks after the screen-saver timeout, since this can sit on a
+            // display indefinitely.
+            menu_wait_any_input("CARTRIDGE NOT SUPPORTED",
+                                "Bank-switched: only 32 KB readable.",
+                                nullptr, MENU_SAVER_TIMEOUT_S);
+#endif
+            // The browser below is reachable because a short read already
+            // falls through to it. Marked as played so the title sequence
+            // does not run after an error message -- a cartridge was fitted,
+            // it simply could not be used.
+            cart_played = true;
+        }
+
+        // Skipped when unsupported: loading a third of a bank-switched game
+        // is what produced the blank screen the message exists to replace.
+        if (!cart_unsupported && cart_len >= 0x2000) {
     #if ENABLE_ACTIVISION
             // Emulated so the game runs, but with no save file: the real
             // cartridge has its own EEPROM and this is not its contents.
@@ -1116,7 +1519,37 @@ int main(void) {
 #if ENABLE_ACTIVISION
         eeprom_load(path);
 #endif
+#if ENABLE_OCM
+        // A ROM file is recognised by its CRC, never forced: the override is
+        // only for a cartridge dumped off the shield, and it would otherwise
+        // still be set from this boot's cartridge.
+        cv_set_ocm_override(false);
+#endif
         cv_load_rom(rom_base, cart_len);
+
+#if ENABLE_OCM
+        // After cv_load_rom, because that is where an OCM ROM is recognised.
+        if (cv_rom_is_ocm()) {
+            ocm_sav_load(path);
+            printf("OCM mapper: %s\n", cv_rom_db_title());
+
+            // The F18A is a replacement video chip with a GPU of its own, and
+            // nothing here emulates it. Saying so is better than a blank
+            // screen that looks like a mapper fault.
+            if (cv_rom_needs_f18a()) {
+                menu_message("F18A REQUIRED",
+                             cv_rom_db_title(),
+                             "Needs an F18A video chip: not emulated.", true);
+                sleep_ms(4000);
+            } else {
+                char l1[48];
+                snprintf(l1, sizeof(l1), "%lu KB, Super Game Cart mapper",
+                         (unsigned long)(cart_len / 1024));
+                menu_message("OPCODE CARTRIDGE", cv_rom_db_title(), l1, false);
+                sleep_ms(1500);
+            }
+        }
+#endif
 
 #if SHOW_CART_INFO
         // What the loader actually concluded, on screen. A ROM that is not a
@@ -1139,8 +1572,9 @@ int main(void) {
                          (unsigned long)(banks - 1),
                          last[0], last[1], last[2]);
             } else {
-                snprintf(l2, sizeof(l2), "not banked, hdr %02X %02X %02X",
-                         rom_base[0], rom_base[1], rom_base[2]);
+                snprintf(l2, sizeof(l2), "hdr %02X %02X %02X  crc %08lX",
+                         rom_base[0], rom_base[1], rom_base[2],
+                         (unsigned long)cv_rom_crc());
             }
             menu_message("CARTRIDGE", l1, l2, false);
             sleep_ms(CART_INFO_MS);
@@ -1153,7 +1587,7 @@ int main(void) {
 #if ENABLE_ACTIVISION
         // On the way back to the browser, which is the only way out of a
         // game, so there is no path that loses a score.
-        eeprom_save();
+        cart_eeprom_save();
 #endif
     }
 }

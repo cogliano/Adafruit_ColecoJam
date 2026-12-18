@@ -52,6 +52,18 @@ const int16_t vol_table[16] = {
      906, 1418, 1889, 2410, 3055, 3681, 4543, 5356,
 };
 
+// Register widths. Several are narrower than a byte, and the hardware returns
+// only the bits it stores -- write 0xFF to register 1 and it reads back 0x0F.
+//
+// This matters beyond accuracy: an SGM game detects the module by writing a
+// value to an AY register and reading it back, and a chip that returns
+// whatever was written looks exactly like no chip at all. Returning the full
+// byte is what made SGM games report the module missing.
+const uint8_t reg_mask[16] = {
+    0xFF, 0x0F, 0xFF, 0x0F, 0xFF, 0x0F, 0x1F, 0xFF,
+    0x1F, 0x1F, 0x1F, 0xFF, 0xFF, 0x0F, 0xFF, 0xFF,
+};
+
 inline uint32_t tone_period(int ch) {
     const uint32_t p = (uint32_t)reg[ch * 2] | ((uint32_t)(reg[ch * 2 + 1] & 0x0F) << 8);
     return p ? p : 1;                    // 0 behaves as 1 in the hardware
@@ -169,13 +181,22 @@ void ay_reset(void) {
 
 void ay_write_address(uint8_t r) { latched = (uint8_t)(r & 0x0F); }
 
-uint8_t ay_read_data(void) { return reg[latched]; }
+uint8_t ay_read_data(void) {
+    // Registers 14 and 15 are the chip's two I/O ports. Nothing is connected
+    // to them on the SGM, so when register 7 has them as inputs -- which is
+    // the reset state -- they float high and read 0xFF rather than whatever
+    // was last written.
+    if (latched == 14 && !(reg[7] & 0x40)) return 0xFF;
+    if (latched == 15 && !(reg[7] & 0x80)) return 0xFF;
+    return reg[latched];
+}
 
 void ay_write_data(uint8_t value) {
     used = true;
-    reg[latched] = value;
+    reg[latched] = (uint8_t)(value & reg_mask[latched]);
 
     if (latched == 13) {
+        value &= 0x0F;
         // Writing the shape register always restarts the envelope, even with
         // the same value -- games use that to retrigger a note.
         env_cont    = (value & 0x08) != 0;

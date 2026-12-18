@@ -49,6 +49,11 @@ extern uint32_t vdp_status_reads;
 extern uint32_t vdp_frame_flags;   // frame flag raised (once per frame)
 extern uint32_t vdp_irq_asserts;   // interrupt line went from released to asserted
 
+// Register writes to the VDP. Zero means nothing ever programmed it, which
+// separates "the display was switched off" from "nothing got far enough to
+// switch it on" -- reg[1] reads 0 either way.
+extern uint32_t vdp_reg_writes;
+
 // Called by the VDP whenever its interrupt output goes from released to
 // asserted. The ColecoVision wires that output to the Z80 /NMI, which latches
 // the falling edge, so this is where the NMI must be raised.

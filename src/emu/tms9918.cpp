@@ -30,6 +30,7 @@ uint32_t vdp_status_reads = 0;
 // the case where an edge can go missing later.
 uint32_t vdp_frame_flags  = 0;
 uint32_t vdp_irq_asserts  = 0;
+uint32_t vdp_reg_writes   = 0;
 
 static void (*irq_callback)(void) = nullptr;
 
@@ -162,6 +163,7 @@ void vdp_write_control(uint8_t value) {
         break;
     default: {   // register write
         int r = value & 0x07;
+        vdp_reg_writes++;
         vdp.reg[r] = vdp.first_byte;
         if (r == 1) {
             // Enabling interrupts while the frame flag is already set asserts

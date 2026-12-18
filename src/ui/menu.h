@@ -3,6 +3,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdbool.h>
+#include <stdint.h>      // uint32_t, for menu_wait_any_input's timeout
 
 // Scans COLECO_DIR for *.ROM. Returns the count, or -1 if the directory is
 // missing.
@@ -38,7 +39,14 @@ enum {
 int menu_boot_options(void);
 
 // Hold a message until any button is pressed and released.
-void menu_wait_any_input(const char *title, const char *l1, const char *l2);
+// Show a message and wait for a button.
+//
+// blank_after_s blanks the screen after that many seconds without input, and
+// then the next press only restores the message rather than dismissing it. 0,
+// the default, never blanks -- which is what the copy screens want, since they
+// are read and dismissed at once.
+void menu_wait_any_input(const char *title, const char *l1, const char *l2,
+                         uint32_t blank_after_s = 0);
 
 // A small disk icon in the bottom-right corner, clear of the emulator's
 // picture, shown briefly when the EEPROM has been written. Call with false to

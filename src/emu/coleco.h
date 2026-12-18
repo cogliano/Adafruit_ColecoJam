@@ -4,6 +4,13 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+// For ENABLE_SGM and friends. This header guards declarations on them, and an
+// undefined macro is 0 to the preprocessor, so without this a translation unit
+// that reached here before config.h would silently lose those declarations
+// rather than fail. coleco.cpp once compiled its entire SGM implementation
+// away exactly that way, and the build said nothing.
+#include "config.h"
+
 #define CV_BIOS_SIZE   0x2000        // 8 KB
 #define CV_RAM_SIZE    0x0400        // 1 KB, mirrored eight times at 0x6000
 #define CV_ROM_MAX     0x8000        // 32 KB standard cartridge window
@@ -83,3 +90,34 @@ uint32_t cv_rom_cur_bank(void);
 // True when the loaded cartridge is an Activision PCB, which is the only kind
 // that carries an EEPROM. Nothing else has anything to save.
 bool cv_rom_has_eeprom(void);
+
+#if ENABLE_OCM
+// Opcode Super Game Cartridge mapper. The EEPROM buffer is 1 KB and is
+// supplied by the loader, which also saves and restores it.
+void cv_ocm_attach(uint8_t *eeprom_1k);
+bool cv_rom_is_ocm(void);
+
+// Force the OCM mapper on the next cv_load_rom, for a cartridge dumped off the
+// shield whose CRC will not be in any database.
+void cv_set_ocm_override(bool on);
+void cv_ocm_frame(void);        // call once per frame: expires the read window
+bool cv_ocm_dirty(void);        // the game has stored something
+void cv_ocm_clear_dirty(void);
+
+// What the game database said, when it recognised the ROM. The title is
+// nullptr for anything unrecognised. F18A is a replacement video chip with its
+// own GPU, which is not emulated -- a ROM needing one will not run, and saying
+// so beats a blank screen.
+const char *cv_rom_db_title(void);
+bool cv_rom_needs_f18a(void);
+
+// CRC32 of the ROM as loaded, recognised or not. Worth showing: a dump whose
+// CRC differs from the published one gets no mapper and fails silently.
+uint32_t cv_rom_crc(void);
+#endif
+
+#if ENABLE_SGM
+// Super Game Module state and register-write counts, for the debug overlay.
+void cv_sgm_debug(bool *upper, bool *lower,
+                  uint32_t *w53, uint32_t *w7f, uint32_t *way);
+#endif

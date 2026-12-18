@@ -25,6 +25,7 @@
 #include "sn76489.h"
 #include "ay8910.h"
 #include "eeprom24.h"
+#include "game_db.h"
 #include <string.h>
 
 #ifdef PICO_ON_DEVICE
@@ -94,6 +95,13 @@ static bool keypad_mode = false;
 static uint8_t sgm_ram[0x8000];
 static bool    sgm_upper = false;   // 0x2000-0x7FFF, port 0x53 bit 0
 static bool    sgm_lower = false;   // 0x0000-0x1FFF over the BIOS, port 0x7F
+
+// Counts of what the game has actually asked the module for. A game that
+// shows nothing and has never written any of these is not failing at SGM
+// emulation -- it has not got as far as using the module.
+static uint32_t sgm_w53 = 0;        // writes to port 0x53
+static uint32_t sgm_w7f = 0;        // writes to port 0x7F
+static uint32_t sgm_way = 0;        // writes to the AY at 0x50/0x51
 #endif
 
 // Previous state of the VDP interrupt line, for edge detection. A file-scope
@@ -143,6 +151,95 @@ static const uint8_t keypad_code[12] = {
 };
 
 // ---------------------------------------------------------------------------
+// Opcode Super Game Cartridge (OCM) mapper
+// ---------------------------------------------------------------------------
+// Four INDEPENDENT 8 KB windows, each with its own bank register, and the
+// registers are set by WRITING the bank number to the top four addresses:
+//
+//   0xFFFC -> register 0, which maps at 0xA000-0xBFFF
+//   0xFFFD -> register 1, which maps at 0xC000-0xDFFF
+//   0xFFFE -> register 2, which maps at 0xE000-0xFFFF
+//   0xFFFF -> register 3, which maps at 0x8000-0x9FFF
+//
+// Two things follow from that. It is nothing like a MegaCart, which has one
+// switchable 16 KB window selected by READING 0xFFC0+n -- so a MegaCart select
+// does nothing at all to one of these cartridges. And because the bank number
+// arrives on the data bus rather than in the address, a reader that cannot
+// drive the data bus cannot switch banks on the real hardware, whatever
+// addresses it presents. The cartridge shield is such a reader.
+//
+// Ported from Gearcoleco's src/OCMMapper.h (Copyright (C) 2021 Ignacio
+// Sanchez, GPL-3.0-or-later).
+#if ENABLE_OCM
+static bool     cv_ocm        = false;
+static uint8_t  ocm_bank[4]   = { 0, 0, 0, 0 };
+static uint32_t ocm_banks     = 0;      // 8 KB banks in the ROM
+static uint8_t  ocm_last_bank = 0;
+static uint8_t *ocm_eeprom    = nullptr;    // 1 KB, supplied by the loader
+
+// What the database said about this ROM, so the loader can name it and warn
+// about anything it cannot provide.
+static const char *cv_db_title  = nullptr;
+static bool        cv_needs_f18a = false;
+
+// The CRC32 of the ROM as loaded, kept whether or not it was recognised.
+//
+// Shown to the user, because recognition is all-or-nothing: a dump that is
+// padded, trimmed, or of another revision has a different CRC, gets no mapper,
+// and fails exactly as it did before with nothing to say why. The number on
+// screen can be compared against a published one.
+static uint32_t    cv_rom_crc_v  = 0;
+
+// Treat the next ROM as OCM whatever its CRC.
+//
+// For a cartridge dumped off the shield rather than loaded from a file: the
+// dump is known to be OCM because bank writes are what produced it, and its
+// CRC need not match any published one -- a dump of a different revision, or
+// one whose bank order differs, is still an OCM cartridge.
+static bool        cv_ocm_override = false;
+
+// The cartridge's EEPROM is reached by a handshake written into
+// 0xE000-0xFFFB: 0xAA, then 0x55, then a command.
+enum { OCM_EEP_NONE = 0, OCM_EEP_INIT, OCM_EEP_STATUS, OCM_EEP_WRITE };
+static uint8_t  ocm_eep_state = OCM_EEP_NONE;
+static uint8_t  ocm_eep_pos   = 0;
+
+// Reads of the EEPROM are only answered for a few frames after register 2 is
+// pointed at the last bank, which is how the cartridge multiplexes the EEPROM
+// into a window that is otherwise ROM.
+static uint32_t ocm_eep_frames = 0;
+
+// Set when the game stores a byte, so a save file is only written if there is
+// something new in it.
+static bool     ocm_eep_dirty  = false;
+
+static inline uint8_t ocm_norm(uint8_t v) {
+    return ocm_banks ? (uint8_t)(v % ocm_banks) : (uint8_t)0;
+}
+
+static inline uint8_t ocm_rom(uint32_t off) {
+    return (cv_rom && off < cv_rom_len) ? cv_rom[off] : (uint8_t)0xFF;
+}
+
+// Called once per frame so the EEPROM read window expires on its own.
+void cv_ocm_frame(void) {
+    if (ocm_eep_frames) ocm_eep_frames--;
+}
+
+void cv_ocm_attach(uint8_t *eeprom_1k) {
+    ocm_eeprom = eeprom_1k;
+}
+
+bool cv_rom_is_ocm(void)       { return cv_ocm; }
+void cv_set_ocm_override(bool on) { cv_ocm_override = on; }
+const char *cv_rom_db_title(void) { return cv_db_title; }
+bool cv_rom_needs_f18a(void)   { return cv_needs_f18a; }
+uint32_t cv_rom_crc(void)      { return cv_rom_crc_v; }
+bool cv_ocm_dirty(void)       { return ocm_eep_dirty; }
+void cv_ocm_clear_dirty(void) { ocm_eep_dirty = false; }
+#endif
+
+// ---------------------------------------------------------------------------
 // Memory
 // ---------------------------------------------------------------------------
 uint8_t HOT(cv_bus_read)(uint16_t addr) {
@@ -179,6 +276,25 @@ uint8_t HOT(cv_bus_read)(uint16_t addr) {
         return cv_act_bank[addr - 0xC000];
     }
 #endif
+#if ENABLE_OCM
+    if (cv_ocm) {
+        if (addr < 0xA000) return ocm_rom((uint32_t)(addr - 0x8000) + (uint32_t)ocm_bank[3] * 0x2000u);
+        if (addr < 0xC000) return ocm_rom((uint32_t)(addr - 0xA000) + (uint32_t)ocm_bank[0] * 0x2000u);
+        if (addr < 0xE000) return ocm_rom((uint32_t)(addr - 0xC000) + (uint32_t)ocm_bank[1] * 0x2000u);
+
+        // Status is reported at 0xE000 itself once the handshake has asked
+        // for it; the game polls here to learn that a write finished.
+        if ((addr & 0x0FFF) == 0 && ocm_eep_state == OCM_EEP_STATUS) return 0xFF;
+
+        // The EEPROM shows through the bottom 512 bytes of this window, but
+        // only while the read window is open and register 2 is on the last
+        // bank. Outside that the same addresses are ordinary ROM.
+        if (ocm_bank[2] == ocm_last_bank && (addr & 0x0FFF) < 0x0200 && ocm_eep_frames)
+            return ocm_eeprom ? ocm_eeprom[addr & 0x03FF] : (uint8_t)0xFF;
+
+        return ocm_rom((uint32_t)(addr - 0xE000) + (uint32_t)ocm_bank[2] * 0x2000u);
+    }
+#endif
 #if ENABLE_MEGACART
     if (cv_bank_mask) {
         if (addr < 0xC000) return cv_fixed_ptr[addr - 0x8000];
@@ -195,6 +311,46 @@ uint8_t HOT(cv_bus_read)(uint16_t addr) {
 }
 
 void HOT(cv_bus_write)(uint16_t addr, uint8_t value) {
+#if ENABLE_OCM
+    // Everything the OCM mapper does lives at 0xE000 and above, and the value
+    // written is what matters -- the opposite of the Activision hotspots
+    // below, where the address carries the meaning and the value is ignored.
+    if (cv_ocm && addr >= 0xE000) {
+        if (addr >= 0xFFFC) {
+            const int reg = addr & 3;
+            if (addr == 0xFFFE) {
+                // Pointing register 2 at the last bank opens the EEPROM read
+                // window for three frames; pointing it anywhere else shuts it.
+                ocm_eep_frames = (ocm_norm(value) == ocm_last_bank) ? 3u : 0u;
+            }
+            ocm_bank[reg] = ocm_norm(value);
+            return;
+        }
+
+        // 0xE000-0xFFFB: the EEPROM handshake.
+        if (value == 0xAA && ocm_eep_pos == 0) { ocm_eep_pos = 1; return; }
+        if (value == 0x55 && ocm_eep_pos == 1) { ocm_eep_pos = 2; return; }
+        if (ocm_eep_pos == 2) {
+            switch (value) {
+            case 0x80: ocm_eep_state = OCM_EEP_INIT; break;
+            case 0x30: if (ocm_eep_state == OCM_EEP_INIT) ocm_eep_state = OCM_EEP_STATUS; break;
+            case 0xA0: ocm_eep_state = OCM_EEP_WRITE; break;
+            default:   break;                       // unknown command, ignored
+            }
+            ocm_eep_pos = 0;
+            return;
+        }
+        if (ocm_eep_state == OCM_EEP_WRITE) {
+            if (ocm_eeprom) {
+                if (ocm_eeprom[addr & 0x03FF] != value) ocm_eep_dirty = true;
+                ocm_eeprom[addr & 0x03FF] = value;
+            }
+            ocm_eep_state = OCM_EEP_NONE;
+            return;
+        }
+        return;                                     // anything else: ignored
+    }
+#endif
 #if ENABLE_ACTIVISION
     // Hotspots in the top page. These are WRITES, and the value does not
     // matter -- the address alone carries the meaning.
@@ -286,16 +442,18 @@ void HOT(cv_bus_out)(uint16_t port, uint8_t value) {
     // unused, and 0x7F is inside the 0x60 group. Handled first so the coarse
     // switch never sees them.
     switch (port & 0xFF) {
-    case 0x50: ay_write_address(value); return;
-    case 0x51: ay_write_data(value);    return;
+    case 0x50: sgm_way++; ay_write_address(value); return;
+    case 0x51: sgm_way++; ay_write_data(value);    return;
     case 0x53:
         // Bit 0 switches the 24 KB window at 0x2000-0x7FFF in.
+        sgm_w53++;
         sgm_upper = (value & 0x01) != 0;
         return;
     case 0x7F:
         // Bit 1 CLEAR maps SGM RAM over the BIOS; set restores the BIOS. The
         // sense is inverted compared with port 0x53, which is a detail worth
         // stating because getting it backwards boots to a dead machine.
+        sgm_w7f++;
         sgm_lower = (value & 0x02) == 0;
         return;
     default:
@@ -338,6 +496,49 @@ bool cv_init(const uint8_t *bios, uint32_t bios_len) {
 
 void cv_load_rom(const uint8_t *rom, uint32_t len) {
     cv_rom = rom;
+
+#if ENABLE_OCM
+    cv_ocm        = false;
+    cv_db_title   = nullptr;
+    cv_needs_f18a = false;
+
+    // Checked before the other mappers, because an OCM ROM is an ordinary
+    // power-of-two size and the MegaCart test below would claim it. Nothing in
+    // the file says which mapper the PCB has, so the ROM has to be recognised
+    // by its CRC -- see game_db.h.
+    {
+        cv_rom_crc_v = cv_crc32(rom, len);
+        const CvGameDbEntry *e = cv_game_db_find(cv_rom_crc_v);
+        if (cv_ocm_override || (e && (e->flags & GDB_OCM))) {
+            cv_ocm        = true;
+            cv_rom_len    = len;
+            // Returning early would otherwise leave a previous game's mapper
+            // flags set, and cv_bus_read() tests Activision before OCM -- so a
+            // MegaCart or Activision cartridge loaded earlier in the session
+            // would keep answering for this one.
+#if ENABLE_ACTIVISION
+            cv_activision = false;
+#endif
+#if ENABLE_MEGACART
+            cv_bank_mask  = 0;
+#endif
+            ocm_banks     = len / 0x2000u;          // 8 KB banks
+            ocm_last_bank = ocm_banks ? (uint8_t)((ocm_banks - 1) & 0xFF) : 0u;
+            // Power-on mapping, which is what puts the cartridge header at
+            // 0x8000 where the BIOS looks for it.
+            ocm_bank[0]   = ocm_norm(3);
+            ocm_bank[1]   = ocm_norm(2);
+            ocm_bank[2]   = ocm_norm(1);
+            ocm_bank[3]   = ocm_norm(0);
+            ocm_eep_state = OCM_EEP_NONE;
+            ocm_eep_pos   = 0;
+            ocm_eep_frames = 0;
+            cv_db_title    = e ? e->title : "Super Game Cartridge";
+            cv_needs_f18a  = e ? ((e->flags & GDB_F18A) != 0) : false;
+            return;
+        }
+    }
+#endif
 
 #if ENABLE_ACTIVISION
     cv_activision = false;
@@ -387,6 +588,19 @@ void cv_reset(void) {
     cv_pad[0].keypad = CV_KEY_NONE;
     cv_pad[1].keypad = CV_KEY_NONE;
     keypad_mode = false;
+#if ENABLE_OCM
+    // The mapping goes back to power-on, as the hardware does. The EEPROM's
+    // contents survive, being the save file.
+    if (cv_ocm) {
+        ocm_bank[0]    = ocm_norm(3);
+        ocm_bank[1]    = ocm_norm(2);
+        ocm_bank[2]    = ocm_norm(1);
+        ocm_bank[3]    = ocm_norm(0);
+        ocm_eep_state  = OCM_EEP_NONE;
+        ocm_eep_pos    = 0;
+        ocm_eep_frames = 0;
+    }
+#endif
 #if ENABLE_ACTIVISION
     if (cv_activision) { cv_act_bank = cv_rom + 0x4000u; eeprom_reset(); }
 #endif
@@ -400,6 +614,7 @@ void cv_reset(void) {
     // over its BIOS.
     sgm_upper = false;
     sgm_lower = false;
+    sgm_w53 = sgm_w7f = sgm_way = 0;
     ay_reset();
 #endif
     z80_reset();
@@ -437,6 +652,9 @@ uint32_t cv_rom_cur_bank(void) {
 }
 
 bool cv_rom_has_eeprom(void) {
+#if ENABLE_OCM
+    if (cv_ocm) return true;        // 1 KB on the cartridge itself
+#endif
 #if ENABLE_ACTIVISION
     return cv_activision;
 #else
@@ -477,6 +695,11 @@ void HOT(cv_run_scanline)(uint16_t *line_dest) {
 }
 
 void HOT(cv_run_frame)(uint16_t *fb, int stride) {
+#if ENABLE_OCM
+    // The cartridge's EEPROM read window is measured in frames, so it is aged
+    // here rather than asking the loader to remember to do it.
+    if (cv_ocm) cv_ocm_frame();
+#endif
     for (int y = 0; y < CV_LINES_PER_FRAME; y++) {
         uint16_t *dest = (vdp.line < VDP_ACTIVE_H && fb)
                        ? (fb + (size_t)vdp.line * stride)
@@ -484,3 +707,18 @@ void HOT(cv_run_frame)(uint16_t *fb, int stride) {
         cv_run_scanline(dest);
     }
 }
+
+#if ENABLE_SGM
+// Super Game Module activity, for the debug overlay. Reports the current
+// mapping and how many times the game has written each of the module's
+// registers, which separates "the module is emulated wrongly" from "the game
+// never used the module".
+void cv_sgm_debug(bool *upper, bool *lower,
+                  uint32_t *w53, uint32_t *w7f, uint32_t *way) {
+    if (upper) *upper = sgm_upper;
+    if (lower) *lower = sgm_lower;
+    if (w53)   *w53   = sgm_w53;
+    if (w7f)   *w7f   = sgm_w7f;
+    if (way)   *way   = sgm_way;
+}
+#endif
