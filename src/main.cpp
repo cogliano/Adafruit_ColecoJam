@@ -534,6 +534,13 @@ static uint32_t load_file_psram(const char *path, uint32_t len) {
     return done;
 }
 
+// Load the BIOS into bios_rom, preferring COLECOJAM.BIN.
+//
+// One function because two paths need it: the boot sequence, and the reload
+// after a PC has written to the card. Returns the length, or 0 if neither file
+// is present and long enough, and reports which file was used through `path`.
+static uint32_t load_bios(const char **path);
+
 static uint32_t load_file(const char *path, uint8_t *dst, uint32_t max_len) {
     FIL f;
     if (f_open(&f, path, FA_READ) != FR_OK) return 0;
@@ -542,6 +549,52 @@ static uint32_t load_file(const char *path, uint8_t *dst, uint32_t max_len) {
     FRESULT r = f_read(&f, dst, max_len, &br);
     f_close(&f);
     return (r == FR_OK) ? (uint32_t)br : 0;
+}
+
+static uint32_t load_bios(const char **path) {
+    *path = COLECO_BIOS_ALT;
+    uint32_t len = load_file(*path, bios_rom, sizeof(bios_rom));
+    if (len < CV_BIOS_SIZE) {
+        *path = COLECO_BIOS_FILE;
+        len = load_file(*path, bios_rom, sizeof(bios_rom));
+    }
+    return (len >= CV_BIOS_SIZE) ? len : 0;
+}
+
+// Tell the menu which BIOS is loaded. Separate from load_bios() because the
+// footer wants the bare filename, not the path.
+static void publish_bios_info(const char *path) {
+#if SHOW_BIOS_CRC
+    const char *slash = strrchr(path, '/');
+    menu_set_bios_info(slash ? slash + 1 : path, cv_bios_crc());
+#else
+    (void)path;
+#endif
+}
+
+// Reload the BIOS after a PC has written to the card.
+//
+// The file may have been replaced, or COLECOJAM.BIN added or removed, while
+// the drive was mounted -- and the running BIOS came from whatever was there
+// at boot. Re-read it and recompute the checksum so the footer describes the
+// file actually in use.
+//
+// A card that comes back with no usable BIOS keeps the one already running:
+// it is in RAM and working, and refusing to boot at this point would be worse
+// than being one revision out of date.
+static void bios_reload_after_media_change(void) {
+    // Remount first: the host wrote behind FatFs's back, so its cached
+    // directory data describes the card as it was.
+    if (f_mount(&fs, "", 1) != FR_OK) return;
+
+    const char *path = nullptr;
+    const uint32_t len = load_bios(&path);
+    if (!len) return;
+    if (!cv_init(bios_rom, len)) return;
+
+    publish_bios_info(path);
+    printf("BIOS reloaded: %s (%lu bytes, CRC %08lX)\n",
+           path, (unsigned long)len, (unsigned long)cv_bios_crc());
 }
 
 // Leave the emulator. Under the pico-bootLoader the useful destination is its
@@ -1068,14 +1121,53 @@ int main(void) {
         fatal(9, "Could not mount the SD card.", "Format it as FAT32 and retry.");
 
     // --- BIOS ------------------------------------------------------------
-    menu_message("ADAFRUIT COLECOJAM", "Loading COLECO.BIN...", nullptr, false);
-    uint32_t bios_len = load_file(COLECO_BIOS_FILE, bios_rom, sizeof(bios_rom));
-    if (bios_len < CV_BIOS_SIZE)
-        fatal(5, "coleco/COLECO.BIN is missing or short.",
-              "An 8 KB ColecoVision BIOS is required.");
+    //
+    // COLECOJAM.BIN first when it exists, COLECO.BIN otherwise.
+    //
+    // A missing BIOS is only fatal when USB drive mode was NOT asked for.
+    // Button 1 at boot is read long before this, and now it decides what
+    // happens here: with it held, a card carrying no BIOS parks in USB drive
+    // mode so the file can be written in place and loaded with a button press.
+    // Before, this check stopped the boot dead and the card had to come out
+    // and go into another machine -- the one thing USB drive mode exists to
+    // avoid.
+    uint32_t    bios_len  = 0;
+    const char *bios_path = COLECO_BIOS_FILE;
+    for (;;) {
+        menu_message("ADAFRUIT COLECOJAM", "Loading BIOS...", nullptr, false);
+
+        bios_len = load_bios(&bios_path);
+        if (bios_len) break;
+
+        if (!want_msc)
+            fatal(5, "No BIOS found in /coleco.",
+                  "Hold Button 1 at boot for USB mode.");
+
+        // Made here so a freshly formatted card shows the folder to drop the
+        // file into, rather than the user having to know the name. Harmless
+        // if it already exists.
+        f_mkdir("/coleco");
+
+        menu_wait_any_input("USB DRIVE MODE",
+                            "No BIOS yet. Copy one to /coleco,",
+                            "then press a button to load it.",
+                            MENU_SAVER_TIMEOUT_S);
+
+        // Remount: the PC has just written to the card behind FatFs's back,
+        // so its cached directory data is stale and the new file would not be
+        // found.
+        f_mount(&fs, "", 1);
+    }
+    printf("BIOS: %s (%lu bytes)\n", bios_path, (unsigned long)bios_len);
 
     if (!cv_init(bios_rom, bios_len))
-        fatal(6, "Emulator init failed.", "Check COLECO.BIN.");
+        fatal(6, "Emulator init failed.", bios_path);
+
+    publish_bios_info(bios_path);
+
+    // Reload the BIOS whenever a PC has written to the card, so replacing it
+    // over USB takes effect without a reset.
+    menu_set_media_changed_cb(bios_reload_after_media_change);
 
 #if ENABLE_MEGACART
     // Before any cartridge is chosen, so an oversized one can be refused with

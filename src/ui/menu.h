@@ -48,6 +48,19 @@ int menu_boot_options(void);
 void menu_wait_any_input(const char *title, const char *l1, const char *l2,
                          uint32_t blank_after_s = 0);
 
+// Called when the host has finished writing to the card, just before the ROM
+// list is rescanned. Lets the loader refresh anything it read from the card
+// and is still holding -- the BIOS, in practice, which may have been replaced
+// while the drive was mounted. Pass nullptr to clear.
+void menu_set_media_changed_cb(void (*cb)(void));
+
+#if SHOW_BIOS_CRC
+// Tell the menu which BIOS loaded, for the footer. `name` is shown as given,
+// so pass the bare filename rather than the path. Safe to call before the
+// menu is ever drawn; nothing is shown until it is.
+void menu_set_bios_info(const char *name, uint32_t crc);
+#endif
+
 // A small disk icon in the bottom-right corner, clear of the emulator's
 // picture, shown briefly when the EEPROM has been written. Call with false to
 // erase it again.

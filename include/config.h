@@ -169,6 +169,19 @@
 // ---------------------------------------------------------------------------
 #define COLECO_DIR          "coleco"
 #define COLECO_BIOS_FILE    "coleco/COLECO.BIN"
+
+// An alternate BIOS, tried first when it exists. The standard name above is
+// used whenever this file is absent, so dropping COLECOJAM.BIN on the card is
+// all it takes to switch, and deleting it is all it takes to switch back.
+#define COLECO_BIOS_ALT     "coleco/COLECOJAM.BIN"
+
+// Show the loaded BIOS file and its CRC32 in the menu footer.
+//
+// Both BIOS names load silently, so without this there is nothing on screen
+// saying which one is in use, or that it is the file you meant. It sits on the
+// one row of the footer that is otherwise blank, between the help line and the
+// controller line.
+#define SHOW_BIOS_CRC       1
 #define ROM_EXTENSION       ".ROM"
 #define MAX_ROM_ENTRIES     512
 #define MAX_FILENAME_LEN    64
@@ -814,9 +827,9 @@
 // The two are combined as "v<version> <build>". The band is only 15 characters
 // wide to the right of the logo, so a longer form such as
 // "version 2.0 (build 115)" would run into the artwork.
-#define ACJ_VERSION         "2.0"
+#define ACJ_VERSION         "2.1"
 
-#define ACJ_BUILD_ID        "bld 148"
+#define ACJ_BUILD_ID        "bld 151"
 
 // ---------------------------------------------------------------------------
 // USB clock test mode overrides. Placed last so they win over the settings

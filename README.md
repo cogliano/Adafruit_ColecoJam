@@ -207,6 +207,13 @@ Bank-switched cartridges can be read through the shield as well as from SD.
 The banking is on the cartridge, so the reader drives it: selecting bank n is a
 read of 0xFFC0+n, which the shield reaches as chip select 3 at offset 0x1FC0+n.
 
+Detection does not run at all when the switchable window is an empty socket.
+A 16 KB cartridge populates CS0 and CS1 only, leaving 0xC000-0xFFFF bare bus;
+hashing that compares noise against noise, which reads as "banked" and then
+matches no bank count -- and the old code took "nothing matched" to mean the
+format's maximum, so a 16 KB cartridge was read as 1 MB. Nothing matching now
+means the reads were not self-consistent, and the cartridge is read unbanked.
+
 The size is discovered rather than assumed. Selecting a bank beyond the real
 count wraps, because the cartridge masks the select with its own bank count, so
 the first count at which a bank reads back identical to bank 0 is the real

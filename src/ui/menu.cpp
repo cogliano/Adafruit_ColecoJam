@@ -598,6 +598,45 @@ static void draw_version_tag(void) {
         draw_char(x + i * CHAR_W, y, tag[i], COL_DIM, RGB565(0, 0, 0), false);
 }
 
+static void (*media_changed_cb)(void) = nullptr;
+
+void menu_set_media_changed_cb(void (*cb)(void)) { media_changed_cb = cb; }
+
+#if SHOW_BIOS_CRC
+// Which BIOS loaded, for the footer. Pushed in by the loader rather than
+// reached for, so this file needs nothing from main.cpp.
+static char     bios_name[24] = { 0 };
+static uint32_t bios_crc      = 0;
+
+void menu_set_bios_info(const char *name, uint32_t crc) {
+    bios_name[0] = '\0';
+    if (name) {
+        strncpy(bios_name, name, sizeof(bios_name) - 1);
+        bios_name[sizeof(bios_name) - 1] = '\0';
+    }
+    bios_crc = crc;
+}
+
+// Row ROWS-2: the only footer row with nothing else on it. Already inside the
+// fill_dim() that clears the footer each frame, so it needs no clearing of its
+// own, and it sits with the other machine metadata rather than competing with
+// the list.
+static void draw_bios_info(void) {
+    if (!bios_name[0]) return;
+#if SHOW_HID_DEBUG
+    // With the HID readout on, the footer grows upward and rows ROWS-2 and
+    // ROWS-1 carry the raw report. The checksum gives way: it is reference
+    // information, the report is a live measurement.
+    return;
+#else
+    char line[COLS + 1];
+    snprintf(line, sizeof(line), "BIOS %s  %08lX",
+             bios_name, (unsigned long)bios_crc);
+    draw_text_centered(ROWS - 2, line, COL_DIM, COL_BG, false);
+#endif
+}
+#endif
+
 static void draw_frame(int selected, int scroll, const char *status,
                        uint16_t status_col) {
     clear_dim(COL_BG);
@@ -717,6 +756,9 @@ static void draw_frame(int selected, int scroll, const char *status,
     }
 #endif
 
+#if SHOW_BIOS_CRC
+    draw_bios_info();
+#endif
     if (status) draw_text_centered(ROW_STATUS, status, status_col, COL_BG, false);
 }
 
@@ -1340,6 +1382,10 @@ bool menu_select_rom(char *out_path, size_t out_len) {
         }
 
         if (usb_msc_media_dirty()) {
+            // Before the rescan: the loader may need to reload the BIOS, and
+            // a ROM list drawn from a card whose BIOS has just changed should
+            // not appear first with stale details beneath it.
+            if (media_changed_cb) media_changed_cb();
             menu_scan_roms();
             if (selected >= roms.count) selected = roms.count ? roms.count - 1 : 0;
             need_redraw = true;

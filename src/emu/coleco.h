@@ -114,6 +114,11 @@ bool cv_rom_needs_f18a(void);
 // CRC32 of the ROM as loaded, recognised or not. Worth showing: a dump whose
 // CRC differs from the published one gets no mapper and fails silently.
 uint32_t cv_rom_crc(void);
+
+// CRC32 of the BIOS passed to cv_init. Shown on the menu so the file in use
+// can be confirmed -- which matters now that COLECOJAM.BIN overrides
+// COLECO.BIN silently.
+uint32_t cv_bios_crc(void);
 #endif
 
 #if ENABLE_SGM

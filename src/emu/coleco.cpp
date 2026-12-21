@@ -189,6 +189,7 @@ static bool        cv_needs_f18a = false;
 // and fails exactly as it did before with nothing to say why. The number on
 // screen can be compared against a published one.
 static uint32_t    cv_rom_crc_v  = 0;
+static uint32_t    cv_bios_crc_v = 0;
 
 // Treat the next ROM as OCM whatever its CRC.
 //
@@ -235,6 +236,7 @@ void cv_set_ocm_override(bool on) { cv_ocm_override = on; }
 const char *cv_rom_db_title(void) { return cv_db_title; }
 bool cv_rom_needs_f18a(void)   { return cv_needs_f18a; }
 uint32_t cv_rom_crc(void)      { return cv_rom_crc_v; }
+uint32_t cv_bios_crc(void)     { return cv_bios_crc_v; }
 bool cv_ocm_dirty(void)       { return ocm_eep_dirty; }
 void cv_ocm_clear_dirty(void) { ocm_eep_dirty = false; }
 #endif
@@ -484,6 +486,11 @@ bool cv_init(const uint8_t *bios, uint32_t bios_len) {
     vdp_set_irq_callback(cv_vdp_irq);
     if (!bios || bios_len < CV_BIOS_SIZE) return false;
     cv_bios = bios;
+    // Computed here rather than in the loader because cv_crc32() already
+    // lives in this file, for ROM identification. Including game_db.h
+    // elsewhere would duplicate its tables, and under copy_to_ram that
+    // duplication costs RAM, not flash.
+    cv_bios_crc_v = cv_crc32(bios, bios_len);
     z80_init();
     vdp_init();
     psg_init();
