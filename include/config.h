@@ -829,7 +829,7 @@
 // "version 2.0 (build 115)" would run into the artwork.
 #define ACJ_VERSION         "2.1"
 
-#define ACJ_BUILD_ID        "bld 151"
+#define ACJ_BUILD_ID        "bld 152"
 
 // ---------------------------------------------------------------------------
 // USB clock test mode overrides. Placed last so they win over the settings

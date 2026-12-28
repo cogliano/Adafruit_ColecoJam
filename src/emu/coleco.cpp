@@ -567,8 +567,17 @@ void cv_load_rom(const uint8_t *rom, uint32_t len) {
 
     // A MegaCart is a whole number of 16 KB banks, and that number is a power
     // of two because the bank select is an address mask rather than a counter.
+    //
+    // "Whole number" is now enforced, not just asserted. Dumps are sometimes a
+    // few bytes long -- Moon Patrol arrives as 32772, four 0xFF bytes past
+    // 32 KB -- and integer division hid the remainder: 32772/0x4000 is 2, a
+    // power of two, so a plain 32 KB cartridge was mapped as a two-bank
+    // MegaCart. That puts the file's second half fixed at 0x8000, where the
+    // BIOS then finds no AA 55 header and reports no cartridge at all. The
+    // tail is dropped by the clamp at the end of this function instead.
     const uint32_t banks = len / 0x4000u;
-    if (len > CV_ROM_MAX && banks >= 2 && (banks & (banks - 1)) == 0) {
+    if (len > CV_ROM_MAX && (len % 0x4000u) == 0 &&
+        banks >= 2 && (banks & (banks - 1)) == 0) {
         cv_bank_mask  = banks - 1;
         cv_fixed_ptr  = rom + (banks - 1) * 0x4000u;
         cv_rom_len    = len;
